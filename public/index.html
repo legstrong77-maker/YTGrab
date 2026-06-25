@@ -708,7 +708,8 @@
 
       <!-- ============ SUBTITLE VIEW ============ -->
       <div id="view-subtitle" class="tool-view">
-        <section class="card glass">
+        <!-- STEP 1：選影片 + 字幕來源 -->
+        <section class="card glass" id="burnStep1">
           <div class="card-glow"></div>
 
           <div class="section-label">影片檔</div>
@@ -721,7 +722,11 @@
 
           <div class="section-label" style="margin-top:20px">字幕來源</div>
           <div class="mode-selector ts-source" id="burnSrc">
-            <button class="mode-btn active" data-subsrc="history" id="burnSrcHist">
+            <button class="mode-btn active" data-subsrc="auto" id="burnSrcAuto">
+              <div class="mode-icon">🤖</div>
+              <div class="mode-label"><span class="mode-name">自動辨識語音</span><span class="mode-desc">AI 直接聽打</span></div>
+            </button>
+            <button class="mode-btn" data-subsrc="history" id="burnSrcHist">
               <div class="mode-icon"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v5h5"/><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8"/><path d="M12 7v5l4 2"/></svg></div>
               <div class="mode-label"><span class="mode-name">歷史逐字稿</span><span class="mode-desc">用做過的字幕</span></div>
             </button>
@@ -730,13 +735,55 @@
               <div class="mode-label"><span class="mode-name">上傳 .srt</span><span class="mode-desc">自己的字幕檔</span></div>
             </button>
           </div>
-          <div id="burnPaneHist" class="ts-pane">
+          <div id="burnPaneAuto" class="ts-pane">
+            <p class="ts-hint" style="margin:8px 2px 0">AI 會聆聽這支影片的語音、自動產生帶時間軸的繁體中文字幕，再依下方樣式燒進畫面。免先做逐字稿。</p>
+          </div>
+          <div id="burnPaneHist" class="ts-pane hidden">
             <select id="burnHistSel" class="ts-input"></select>
           </div>
           <div id="burnPaneFile" class="ts-pane hidden">
             <div class="file-drop" id="burnSrtDrop">點此選擇 .srt 字幕檔<div class="ts-filename" id="burnSrtName"></div></div>
             <input type="file" id="burnSrt" class="hidden" accept=".srt,text/plain" />
           </div>
+
+          <button class="btn btn-primary btn-glow" id="burnPrepare">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+            <span id="burnPrepareLabel">辨識並預覽字幕</span>
+          </button>
+          <div class="ts-progress hidden" id="burnPrepProg">
+            <div class="progress-bar-wrap"><div class="progress-bar" id="burnPrepBar"><div class="progress-bar-shimmer"></div></div></div>
+            <p class="ts-stage" id="burnPrepStage">準備中…</p>
+          </div>
+          <p class="ts-err hidden" id="burnPrepErr"></p>
+        </section>
+
+        <!-- STEP 2：校對字幕 + 樣式 + 燒錄 -->
+        <section class="card glass hidden" id="burnStep2">
+          <div class="card-glow"></div>
+
+          <div class="burn-step2-head">
+            <button class="btn btn-ghost ts-mini" id="burnBack">← 重新選擇</button>
+            <span class="ts-hint" id="burnVidTag"></span>
+          </div>
+
+          <div class="section-label">校對字幕（可改文字 / 時間，也能增刪句子）</div>
+          <div class="burn-editor-toolbar">
+            <span class="ts-hint" id="burnCueCount"></span>
+            <div class="burn-editor-tools">
+              <label class="burn-linelen">每行
+                <select id="burnLineLen">
+                  <option value="12">12 字</option>
+                  <option value="16">16 字</option>
+                  <option value="18" selected>18 字</option>
+                  <option value="22">22 字</option>
+                  <option value="28">28 字</option>
+                </select>
+              </label>
+              <button class="btn btn-ghost ts-mini" id="burnReseg">↻ 重新斷句</button>
+              <button class="btn btn-ghost ts-mini" id="burnAddCue">＋ 新增一句</button>
+            </div>
+          </div>
+          <div class="burn-editor" id="burnEditor"></div>
 
           <div class="section-label" style="margin-top:20px">字幕方式</div>
           <div class="mode-selector" id="burnMode">
@@ -746,8 +793,104 @@
             </button>
             <button class="mode-btn" data-burn="hard" id="burnModeHard">
               <div class="mode-icon">🔥</div>
-              <div class="mode-label"><span class="mode-name">燒錄硬字幕</span><span class="mode-desc">慢·永遠顯示</span></div>
+              <div class="mode-label"><span class="mode-name">燒錄硬字幕</span><span class="mode-desc">慢·永遠顯示·可調樣式</span></div>
             </button>
+          </div>
+
+          <!-- 字幕樣式 + 畫質（僅硬字幕適用） -->
+          <div id="burnStyleWrap">
+            <div class="section-label" style="margin-top:20px">字幕樣式 · 即時預覽</div>
+
+            <div class="burn-preview" id="burnPreview">
+              <div class="burn-preview-cap" id="burnPreviewCap">這是字幕預覽 Subtitle preview</div>
+            </div>
+
+            <div class="tb-grid" style="margin-top:14px">
+              <label>字型
+                <select id="bsFont" class="ts-input">
+                  <option value="Microsoft JhengHei" selected>微軟正黑體</option>
+                  <option value="Microsoft YaHei">微軟雅黑</option>
+                  <option value="DFKai-SB">標楷體</option>
+                  <option value="PMingLiU">新細明體</option>
+                  <option value="SimHei">黑體</option>
+                  <option value="Arial">Arial（英數）</option>
+                </select>
+              </label>
+              <label>字級
+                <select id="bsSize" class="ts-input">
+                  <option value="18">小 18</option>
+                  <option value="24" selected>中 24</option>
+                  <option value="32">大 32</option>
+                  <option value="44">特大 44</option>
+                </select>
+              </label>
+              <label>文字顏色
+                <select id="bsColor" class="ts-input">
+                  <option value="white" selected>白</option>
+                  <option value="yellow">黃</option>
+                  <option value="cyan">青</option>
+                  <option value="green">綠</option>
+                  <option value="orange">橘</option>
+                  <option value="pink">粉</option>
+                  <option value="black">黑</option>
+                </select>
+              </label>
+              <label>位置
+                <select id="bsPos" class="ts-input">
+                  <option value="bottom" selected>底部</option>
+                  <option value="middle">中間</option>
+                  <option value="top">頂部</option>
+                </select>
+              </label>
+              <label>外框 / 底色
+                <select id="bsBox" class="ts-input">
+                  <option value="outline" selected>黑色外框</option>
+                  <option value="box">半透明黑底</option>
+                </select>
+              </label>
+              <label>外框粗細
+                <select id="bsOutline" class="ts-input">
+                  <option value="0">無</option>
+                  <option value="1">細</option>
+                  <option value="2" selected>中</option>
+                  <option value="4">粗</option>
+                </select>
+              </label>
+              <label>底部距離
+                <select id="bsMargin" class="ts-input">
+                  <option value="20">近</option>
+                  <option value="40" selected>中</option>
+                  <option value="80">遠</option>
+                  <option value="140">很遠</option>
+                </select>
+              </label>
+              <label class="burn-check-cell">粗體
+                <span class="ts-toggle" style="margin-top:6px">
+                  <input type="checkbox" id="bsBold" /> <span class="ts-toggle-label">加粗</span>
+                </span>
+              </label>
+            </div>
+
+            <div class="section-label" style="margin-top:20px">輸出畫質</div>
+            <div class="tb-grid">
+              <label>清晰度
+                <select id="bsCq" class="ts-input">
+                  <option value="18">最高（檔大）</option>
+                  <option value="23" selected>高</option>
+                  <option value="28">中</option>
+                  <option value="33">省空間</option>
+                </select>
+              </label>
+              <label>解析度
+                <select id="bsScale" class="ts-input">
+                  <option value="0" selected>維持原畫質</option>
+                  <option value="1080">1080p</option>
+                  <option value="720">720p</option>
+                  <option value="480">480p</option>
+                </select>
+              </label>
+            </div>
+            <p class="ts-hint" id="burnStyleNote" style="margin:12px 2px 0">樣式與畫質設定只在「燒錄硬字幕」時生效；軟字幕的外觀由播放器決定。</p>
           </div>
 
           <button class="btn btn-download btn-glow" id="burnGo">
@@ -810,7 +953,11 @@
             <button class="bd-seg" data-op="vocal">🎤 去人聲</button>
             <button class="bd-seg" data-op="audioclip">🎵 音訊片段</button>
             <button class="bd-seg" data-op="watermark">🏷 浮水印</button>
+            <button class="bd-seg" data-op="trim">⏱ 裁切片段</button>
+            <button class="bd-seg" data-op="overlay">🏞 圖片疊加</button>
+            <button class="bd-seg" data-op="audiomix">🎶 混音配樂</button>
             <button class="bd-seg" data-op="short">🎬 自動短影音</button>
+            <button class="bd-seg" data-op="raw">⌨️ Raw 指令</button>
           </div>
 
           <!-- 轉檔 -->
@@ -973,10 +1120,89 @@
             </div>
           </div>
 
+          <!-- 裁切片段 -->
+          <div class="tb-params hidden" id="tbp-trim">
+            <span class="tb-plabel">保留的時間段（畫面＋聲音一起留下）</span>
+            <div class="clip-row" style="padding:0">
+              <input type="text" id="tbTrimStart" class="ts-input clip-input" placeholder="開始 0:30" />
+              <span class="clip-arrow">→</span>
+              <input type="text" id="tbTrimEnd" class="ts-input clip-input" placeholder="結束 1:00（留空＝到結尾）" />
+            </div>
+            <p class="ts-hint" style="margin-top:8px">精準裁切、重新編碼（優先 GPU），輸出 MP4。</p>
+          </div>
+
+          <!-- 圖片疊加 -->
+          <div class="tb-params hidden" id="tbp-overlay">
+            <span class="tb-plabel">疊加圖片（建議用去背 PNG 當 logo）</span>
+            <div class="file-drop" id="tbOvDrop">點此選擇圖片，或拖曳到這裡<div class="ts-filename" id="tbOvName"></div></div>
+            <input type="file" id="tbOvFile" class="hidden" accept="image/*" />
+            <span class="tb-plabel">位置</span>
+            <div class="bd-seg-group" id="tbOvPos">
+              <button class="bd-seg" data-pos="tl">左上</button>
+              <button class="bd-seg active" data-pos="tr">右上</button>
+              <button class="bd-seg" data-pos="bl">左下</button>
+              <button class="bd-seg" data-pos="br">右下</button>
+              <button class="bd-seg" data-pos="center">正中</button>
+            </div>
+            <div class="tb-grid" style="margin-top:14px">
+              <label>大小（佔寬 %）<input type="number" id="tbOvScale" class="ts-input" value="18" min="2" max="100" /></label>
+              <label>透明度 %<input type="number" id="tbOvOpacity" class="ts-input" value="100" min="0" max="100" /></label>
+              <label>邊距 px<input type="number" id="tbOvMargin" class="ts-input" value="24" min="0" max="400" /></label>
+            </div>
+          </div>
+
+          <!-- 混音配樂 -->
+          <div class="tb-params hidden" id="tbp-audiomix">
+            <span class="tb-plabel">背景音樂（從你下載過的音樂挑）</span>
+            <select id="tbMixBgm" class="ts-input"></select>
+            <span class="tb-plabel">方式</span>
+            <div class="bd-seg-group" id="tbMixMode">
+              <button class="bd-seg active" data-mix="mix">混音（原聲＋配樂）</button>
+              <button class="bd-seg" data-mix="replace">換掉（只留配樂）</button>
+            </div>
+            <div class="tb-grid" style="margin-top:14px">
+              <label>原聲音量 %<input type="number" id="tbMixOrig" class="ts-input" value="100" min="0" max="300" /></label>
+              <label>配樂音量 %<input type="number" id="tbMixBgmVol" class="ts-input" value="50" min="0" max="300" /></label>
+            </div>
+            <label class="ts-toggle" style="margin-top:14px">
+              <input type="checkbox" id="tbMixFade" checked /> <span class="ts-toggle-label">配樂淡入淡出</span>
+            </label>
+            <p class="ts-hint" style="margin-top:8px">配樂太短會自動循環補滿整支影片；「換掉」模式下原聲音量無作用。</p>
+          </div>
+
+          <!-- Raw 指令 -->
+          <div class="tb-params hidden" id="tbp-raw">
+            <span class="tb-plabel">ffmpeg 參數（自動接在 <code>-i 來源</code> 之後、輸出檔之前）</span>
+            <input type="text" id="tbRawArgs" class="ts-input" placeholder="例：-vf hflip -c:v h264_nvenc -cq 23 -c:a copy" />
+            <span class="tb-plabel">輸出格式</span>
+            <div class="bd-seg-group" id="tbRawFmt">
+              <button class="bd-seg active" data-rfmt="mp4">MP4</button>
+              <button class="bd-seg" data-rfmt="mkv">MKV</button>
+              <button class="bd-seg" data-rfmt="webm">WEBM</button>
+              <button class="bd-seg" data-rfmt="gif">GIF</button>
+              <button class="bd-seg" data-rfmt="mp3">MP3</button>
+              <button class="bd-seg" data-rfmt="png">PNG</button>
+            </div>
+            <p class="ts-hint" style="margin-top:8px">進階（本機限定）：等同跑 <code>ffmpeg -i 來源 [你的參數] 輸出</code>。不熟可略過。</p>
+          </div>
+
           <button class="btn btn-download btn-glow" id="tbGo">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.6 5.3l-6.4 6.4a1.4 1.4 0 0 0 2 2l6.4-6.4a4 4 0 0 0 5.3-5.6l-2.4 2.4-2-2 2.7-2.1z"/></svg>
             <span>開始處理</span>
           </button>
+
+          <!-- 一鍵串接 -->
+          <div class="tb-chain" id="tbChain">
+            <div class="tb-chain-head">
+              <span class="tb-plabel" style="margin:0">🔗 串接清單（多步驟一次跑完）</span>
+              <button type="button" class="btn btn-ghost ts-mini" id="tbChainAdd">➕ 加入目前設定</button>
+            </div>
+            <div id="tbChainList" class="tb-chain-list"></div>
+            <button class="btn btn-download btn-glow hidden" id="tbChainRun">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+              <span>執行串接</span>
+            </button>
+          </div>
 
           <div class="ts-progress hidden" id="tbProg">
             <div class="progress-bar-wrap"><div class="progress-bar" id="tbBar"><div class="progress-bar-shimmer"></div></div></div>
