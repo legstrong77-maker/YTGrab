@@ -23,7 +23,7 @@ import numpy as np
 import soundfile as sf
 import torch
 import uvicorn
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 import io
@@ -76,6 +76,18 @@ except Exception:
     print("[警告] 找不到 opencc，輸出可能含簡體字。請 pip install opencc-python-reimplemented")
     def to_traditional(text: str) -> str:
         return text
+
+# ---------------------------------------------------------------------------
+# 中文斷詞（讓自動斷句不切在詞中間）；沒裝 jieba 時退回字元級切法
+# ---------------------------------------------------------------------------
+try:
+    import jieba
+    jieba.setLogLevel(20)
+    _HAS_JIEBA = True
+except Exception:
+    _HAS_JIEBA = False
+    print("[提示] 未安裝 jieba，自動斷句改用字元級切法。可 pip install jieba 取得更自然的斷句。")
+
 
 # ---------------------------------------------------------------------------
 # 載入模型（啟動時載入一次，常駐記憶體）
@@ -314,6 +326,196 @@ def title_for(job_id: str) -> str:
     return job_id
 
 
+def _transcribe_segments(media_path: Path, job: dict, base: Path,
+                         prog_lo: float = 0.05, prog_hi: float = 0.95):
+    """任意影音 → 帶時間軸的字幕段落 [(start, end, text)]。
+    進度更新落在 [prog_lo, prog_hi]。回傳 None 代表使用者已取消。"""
+    job.update(stage="轉換音訊格式…", progress=prog_lo)
+    wav_path = base.with_suffix(".16k.wav")
+    to_wav16k(media_path, wav_path)
+
+    wave, sr = sf.read(str(wav_path), dtype="float32")
+    if wave.ndim > 1:
+        wave = wave.mean(axis=1)
+    duration = len(wave) / sr
+    step = CHUNK_SECONDS * sr
+    total = max(1, int(np.ceil(len(wave) / step)))
+    job["duration"] = duration
+
+    valid = [i for i in range(total) if len(wave[i * step:(i + 1) * step]) >= sr * 0.2]
+    nvalid = max(1, len(valid))
+    segments = []
+    done = 0
+    for b in range(0, len(valid), BATCH_SIZE):
+        if job.get("cancel"):
+            job.update(state="cancelled", stage="已取消")
+            return None
+        grp = valid[b:b + BATCH_SIZE]
+        pieces = [wave[i * step:(i + 1) * step] for i in grp]
+        texts = transcribe_batch(pieces)
+        for i, text in zip(grp, texts):
+            if text:
+                start = i * CHUNK_SECONDS
+                end = min((i + 1) * CHUNK_SECONDS, duration)
+                segments.append((start, end, text))
+        done += len(grp)
+        job.update(
+            stage=f"辨識語音中… {done}/{nvalid} 段",
+            progress=prog_lo + (prog_hi - prog_lo) * done / nvalid,
+        )
+    return segments
+
+
+def segments_to_srt(segments) -> str:
+    """段落 → SRT 文字。"""
+    lines = []
+    for idx, (start, end, text) in enumerate(segments, 1):
+        lines.append(f"{idx}\n{fmt_ts(start)} --> {fmt_ts(end)}\n{text}\n")
+    return "\n".join(lines)
+
+
+def parse_ts(s: str) -> float:
+    """時間字串 → 秒。支援 H:MM:SS,mmm / MM:SS.mmm / SS.mmm。"""
+    s = (s or "").strip().replace(",", ".")
+    try:
+        sec = 0.0
+        for p in s.split(":"):
+            sec = sec * 60 + float(p)
+        return max(0.0, sec)
+    except ValueError:
+        return 0.0
+
+
+def parse_srt(raw: str):
+    """SRT/VTT 文字 → [{start, end, text}]（秒）。容錯：忽略序號、合併多行、去標籤。"""
+    cues = []
+    raw = (raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    for blk in re.split(r"\n\s*\n", raw):
+        lines = blk.split("\n")
+        ti = next((i for i, l in enumerate(lines) if "-->" in l), None)
+        if ti is None:
+            continue
+        m = re.search(r"([\d:.,]+)\s*-->\s*([\d:.,]+)", lines[ti])
+        if not m:
+            continue
+        text = "\n".join(lines[ti + 1:]).strip()
+        text = re.sub(r"<[^>]+>", "", re.sub(r"\{\\[^}]*\}", "", text)).strip()
+        if text and not text.upper().startswith("WEBVTT"):
+            cues.append({"start": parse_ts(m.group(1)), "end": parse_ts(m.group(2)), "text": text})
+    return cues
+
+
+_SENT_END = "。！？!?…；;"        # 句末標點：硬邊界
+# 黏著字：一行不要停在這些字（它們和後字相連，例：的/了/和），避免「…的」斷行
+_LEADING_BIND = set("的地得了和與跟或而把被在對從向給讓使之其且或於")
+
+
+def _wrap_units(units, max_len):
+    """把最小單位（jieba 詞或單字）平衡組行：每行盡量接近且不超過 max_len，
+    且行尾不停在黏著字。回傳行字串列表。"""
+    units = [u for u in units if u]
+    total = sum(len(u) for u in units)
+    if total == 0:
+        return []
+    if total <= max_len:
+        return ["".join(units)]
+    n = max(1, -(-total // max_len))     # 目標行數（無條件進位）
+    target = total / n                    # 每行理想字數，讓長度平衡
+    lines, cur = [], ""
+    for u in units:
+        if len(u) > max_len:              # 單一超長詞：硬切
+            if cur:
+                lines.append(cur)
+                cur = ""
+            for i in range(0, len(u), max_len):
+                lines.append(u[i:i + max_len])
+            continue
+        if not cur:
+            cur = u
+            continue
+        over = len(cur) + len(u) > max_len
+        binder = cur[-1] in _LEADING_BIND
+        if over and (not binder or len(cur) + len(u) > int(max_len * 1.3)):
+            lines.append(cur)
+            cur = u
+        elif (not over) and len(cur) >= target and not binder:
+            lines.append(cur)
+            cur = u
+        else:
+            cur += u
+    if cur:
+        lines.append(cur)
+    return [l for l in lines if l]
+
+
+def split_segment_text(start: float, end: float, text: str, max_len: int = 18):
+    """把一段辨識文字切成較短、好讀的字幕句（詞彙感知、不切詞中間），
+    時間依字數比例分配。回傳 [{start,end,text}]。"""
+    text = (text or "").strip()
+    if not text:
+        return []
+    max_len = max(6, min(40, int(max_len) if str(max_len).strip() else 18))
+    # 1) 先依句末標點切（保留標點當硬邊界）
+    sentences, buf = [], ""
+    for ch in text:
+        buf += ch
+        if ch in _SENT_END:
+            sentences.append(buf.strip())
+            buf = ""
+    if buf.strip():
+        sentences.append(buf.strip())
+    # 2) 每句再平衡換行；有 jieba 用詞、否則退回單字
+    refined = []
+    for sent in sentences:
+        if len(sent) <= max_len:
+            refined.append(sent)
+            continue
+        units = jieba.lcut(sent) if _HAS_JIEBA else list(sent)
+        refined.extend(_wrap_units(units, max_len))
+    refined = [p for p in (x.strip() for x in refined) if p]
+    if not refined:
+        return [{"start": round(start, 3), "end": round(end, 3), "text": text}]
+    # 3) 依字數比例分配時間
+    total = sum(len(p) for p in refined) or 1
+    span = max(0.001, end - start)
+    out, t = [], start
+    for i, p in enumerate(refined):
+        e2 = end if i == len(refined) - 1 else t + span * len(p) / total
+        out.append({"start": round(t, 3), "end": round(e2, 3), "text": p})
+        t = e2
+    return out
+
+
+def expand_segments(segments, max_len: int = 18):
+    """tuple 段落 [(s,e,text)] → 細切後的 cue dicts（更短、更像逐句字幕）。"""
+    cues = []
+    for (s, e, text) in segments:
+        cues.extend(split_segment_text(s, e, text, max_len))
+    return cues
+
+
+def cues_to_srt(cues) -> str:
+    """cue dicts → SRT 文字（排序、過濾空白、修正 end<=start）。"""
+    clean = []
+    for c in cues or []:
+        text = str(c.get("text") or "").strip()
+        if not text:
+            continue
+        try:
+            s = max(0.0, float(c.get("start") or 0))
+            e = float(c.get("end") or 0)
+        except (TypeError, ValueError):
+            continue
+        if e <= s:
+            e = s + 1.2
+        clean.append((s, e, text))
+    clean.sort(key=lambda x: x[0])
+    lines = []
+    for idx, (s, e, text) in enumerate(clean, 1):
+        lines.append(f"{idx}\n{fmt_ts(s)} --> {fmt_ts(e)}\n{text}\n")
+    return "\n".join(lines)
+
+
 def process_job(job_id: str):
     job = JOBS[job_id]
     base = WORK_DIR / job_id
@@ -345,49 +547,14 @@ def process_job(job_id: str):
             raw = Path(job["upload_path"])
             job["title"] = job.get("title") or raw.stem
 
-        # 2) 轉 16k 單聲道 wav
-        job.update(stage="轉換音訊格式…", progress=0.02)
-        wav_path = base.with_suffix(".16k.wav")
-        to_wav16k(raw, wav_path)
-
-        # 3) 讀取波形並分段轉寫
-        wave, sr = sf.read(str(wav_path), dtype="float32")
-        if wave.ndim > 1:
-            wave = wave.mean(axis=1)
-        duration = len(wave) / sr
-        step = CHUNK_SECONDS * sr
-        total = max(1, int(np.ceil(len(wave) / step)))
-        job["duration"] = duration
-
-        # 只保留夠長的段，分批送進模型（批次推論）
-        valid = [i for i in range(total) if len(wave[i * step:(i + 1) * step]) >= sr * 0.2]
-        nvalid = max(1, len(valid))
-        segments = []   # (start, end, text)
-        done = 0
-        for b in range(0, len(valid), BATCH_SIZE):
-            if job.get("cancel"):
-                job.update(state="cancelled", stage="已取消")
-                return
-            grp = valid[b:b + BATCH_SIZE]
-            pieces = [wave[i * step:(i + 1) * step] for i in grp]
-            texts = transcribe_batch(pieces)
-            for i, text in zip(grp, texts):
-                if text:
-                    start = i * CHUNK_SECONDS
-                    end = min((i + 1) * CHUNK_SECONDS, duration)
-                    segments.append((start, end, text))
-            done += len(grp)
-            job.update(
-                stage=f"轉寫中… {done}/{nvalid} 段",
-                progress=0.05 + 0.93 * done / nvalid,
-            )
+        # 2~3) 轉 16k wav 並分段批次辨識（共用函式）
+        segments = _transcribe_segments(raw, job, base, prog_lo=0.05, prog_hi=0.98)
+        if segments is None:   # 已取消
+            return
 
         # 4) 組合結果
         full_text = "\n".join(s[2] for s in segments).strip()
-        srt_lines = []
-        for idx, (start, end, text) in enumerate(segments, 1):
-            srt_lines.append(f"{idx}\n{fmt_ts(start)} --> {fmt_ts(end)}\n{text}\n")
-        srt = "\n".join(srt_lines)
+        srt = segments_to_srt(segments)
 
         (base.parent / f"{job_id}.txt").write_text(full_text, encoding="utf-8")
         (base.parent / f"{job_id}.srt").write_text(srt, encoding="utf-8")
@@ -399,35 +566,98 @@ def process_job(job_id: str):
         job.update(state="error", error=str(e), stage="發生錯誤")
 
 
+# ASS 顏色為 &HBBGGRR（注意位元組順序與一般 RGB 相反）
+ASS_COLORS = {
+    "white": "&HFFFFFF", "black": "&H000000", "yellow": "&H00FFFF",
+    "cyan": "&HFFFF00", "green": "&H00FF00", "red": "&H0000FF",
+    "orange": "&H0080FF", "pink": "&HC1B6FF",
+}
+
+
+def _clamp_int(v, lo, hi, default):
+    try:
+        return max(lo, min(hi, int(v)))
+    except (TypeError, ValueError):
+        return default
+
+
+def build_force_style(s: dict) -> str:
+    """把前端字幕樣式參數轉成 ffmpeg subtitles 濾鏡的 force_style 字串。"""
+    s = s or {}
+    font = str(s.get("font") or "Microsoft JhengHei").replace(",", " ").replace("'", "")
+    size = _clamp_int(s.get("size"), 10, 80, 24)
+    primary = ASS_COLORS.get(s.get("color"), "&HFFFFFF")
+    outline_col = ASS_COLORS.get(s.get("outlineColor"), "&H000000")
+    bold = -1 if s.get("bold") else 0
+    align = {"bottom": 2, "middle": 5, "top": 8}.get(s.get("pos"), 2)
+    margin_v = _clamp_int(s.get("marginV"), 0, 600, 40)
+    parts = [
+        f"FontName={font}", f"FontSize={size}",
+        f"PrimaryColour={primary}", f"OutlineColour={outline_col}",
+        f"Bold={bold}", f"Alignment={align}", f"MarginV={margin_v}",
+    ]
+    if s.get("box") == "black":
+        # 不透明背景條（半透明黑底，&HAABBGGRR，AA=80 約 50%）
+        parts += ["BorderStyle=3", "BackColour=&H80000000", "Outline=0", "Shadow=0"]
+    else:
+        outline = _clamp_int(s.get("outline"), 0, 6, 2)
+        parts += ["BorderStyle=1", f"Outline={outline}", "Shadow=1"]
+    return ",".join(parts)
+
+
 def process_burn(job_id: str):
-    """把字幕合進影片：soft=軟字幕軌（快）；hard=燒錄硬字幕（重新編碼，優先用 GPU）。"""
+    """把字幕合進影片：soft=軟字幕軌（快）；hard=燒錄硬字幕（重新編碼，優先用 GPU）。
+    auto=True 時先用 Whisper 辨識影片語音、自動產生字幕，再燒錄。"""
     job = JOBS[job_id]
     try:
         vid = Path(job["video_path"])
         srt = WORK_DIR / f"{job_id}.sub.srt"
         out = WORK_DIR / f"{job_id}.out.mp4"
+
+        # 0) 自動辨識：沒有現成字幕，先從影片語音產生字幕
+        if job.get("auto"):
+            enc_lo = 0.55   # 辨識佔前半進度，編碼佔後半
+            segments = _transcribe_segments(vid, job, WORK_DIR / job_id,
+                                            prog_lo=0.03, prog_hi=enc_lo)
+            if segments is None:   # 已取消
+                return
+            if not segments:
+                raise RuntimeError("辨識不到語音內容，無法自動產生字幕")
+            srt.write_text(segments_to_srt(segments), encoding="utf-8")
+        else:
+            enc_lo = 0.3
+
         if not srt.exists():
             raise RuntimeError("找不到字幕檔")
 
         if job["burn_mode"] == "soft":
-            job.update(stage="封裝軟字幕中…", progress=0.4)
+            job.update(stage="封裝軟字幕中…", progress=max(enc_lo, 0.4))
             r = run([FFMPEG, "-y", "-i", str(vid), "-i", str(srt),
                      "-c", "copy", "-c:s", "mov_text",
                      "-metadata:s:s:0", "language=chi", str(out)])
             if r.returncode != 0 or not out.exists():
                 raise RuntimeError("軟字幕封裝失敗：" + (r.stderr[-400:] if r.stderr else ""))
         else:
-            job.update(stage="燒錄硬字幕中…（重新編碼，可能需要數分鐘）", progress=0.3)
+            job.update(stage="燒錄硬字幕中…（重新編碼，可能需要數分鐘）", progress=enc_lo)
             # 用相對檔名避開 Windows subtitles 濾鏡的路徑跳脫問題（cwd 設為 WORK_DIR）
             rel = f"{job_id}.sub.srt"
-            base = [FFMPEG, "-y", "-i", str(vid), "-vf", f"subtitles={rel}", "-c:a", "copy"]
+            style = build_force_style(job.get("style"))
+            # 解析度縮放（維持原樣則不加）；縮放需在燒字幕前，故串在同一條 -vf
+            scale = _clamp_int(job.get("scale"), 0, 4320, 0)
+            vf_parts = []
+            if scale and scale >= 144:
+                vf_parts.append(f"scale=-2:{scale}")
+            vf_parts.append(f"subtitles={rel}:force_style='{style}'")
+            vf = ",".join(vf_parts)
+            cq = _clamp_int(job.get("cq"), 0, 51, 23)
+            base = [FFMPEG, "-y", "-i", str(vid), "-vf", vf, "-c:a", "copy"]
             kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace",
                       cwd=str(WORK_DIR), env={**os.environ, "PYTHONIOENCODING": "utf-8"})
             # 先試 GPU（nvenc），失敗退回 CPU（libx264）
-            r = subprocess.run(base + ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23", str(out)], **kw)
+            r = subprocess.run(base + ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", str(cq), str(out)], **kw)
             if r.returncode != 0 or not out.exists():
                 job.update(stage="GPU 編碼不可用，改用 CPU 編碼…")
-                r = subprocess.run(base + ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", str(out)], **kw)
+                r = subprocess.run(base + ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(cq), str(out)], **kw)
             if r.returncode != 0 or not out.exists():
                 raise RuntimeError("字幕燒錄失敗：" + (r.stderr[-400:] if r.stderr else ""))
 
@@ -689,7 +919,11 @@ def delete_result(job_id: str):
 @app.post("/api/burn")
 async def burn(
     mode: str = Form("soft"),
+    source: str = Form("history"),    # history | file | auto
     history_id: str = Form(""),
+    style: str = Form(""),            # JSON 字串：字幕樣式
+    cq: str = Form("23"),             # 硬字幕畫質（越小越清晰）
+    scale: str = Form("0"),           # 解析度高度，0=維持原樣
     video: UploadFile = File(...),
     srt: UploadFile | None = File(None),
 ):
@@ -699,23 +933,166 @@ async def burn(
     with open(vpath, "wb") as f:
         shutil.copyfileobj(video.file, f)
 
+    auto = source == "auto"
     srt_path = WORK_DIR / f"{job_id}.sub.srt"
-    if srt is not None and srt.filename:
+    if auto:
+        pass   # 字幕由 process_burn 內辨識產生
+    elif srt is not None and srt.filename:
         with open(srt_path, "wb") as f:
             shutil.copyfileobj(srt.file, f)
     elif valid_id(history_id) and (WORK_DIR / f"{history_id}.srt").exists():
         shutil.copyfile(WORK_DIR / f"{history_id}.srt", srt_path)
     else:
-        raise HTTPException(400, "請提供字幕：上傳 .srt 或選擇一個歷史逐字稿")
+        raise HTTPException(400, "請提供字幕：自動辨識、上傳 .srt 或選擇一個歷史逐字稿")
+
+    try:
+        style_obj = json.loads(style) if style else {}
+        if not isinstance(style_obj, dict):
+            style_obj = {}
+    except Exception:
+        style_obj = {}
 
     JOBS[job_id] = {
         "id": job_id, "state": "running", "stage": "準備中…", "progress": 0.0,
         "title": Path(video.filename or "video").stem,
         "burn_mode": "hard" if mode == "hard" else "soft",
         "video_path": str(vpath), "error": "",
+        "auto": auto, "style": style_obj,
+        "cq": _clamp_int(cq, 0, 51, 23), "scale": _clamp_int(scale, 0, 4320, 0),
     }
     threading.Thread(target=process_burn, args=(job_id,), daemon=True).start()
     return {"job_id": job_id}
+
+
+def process_prepare(job_id: str, source: str, history_id: str):
+    """取得待校對字幕：auto=辨識影片語音；file/history=解析既有 SRT。"""
+    job = JOBS[job_id]
+    try:
+        if source == "auto":
+            segs = _transcribe_segments(Path(job["video_path"]), job,
+                                        WORK_DIR / job_id, prog_lo=0.05, prog_hi=0.97)
+            if segs is None:   # 已取消
+                return
+            cues = expand_segments(segs)
+        elif source == "file":
+            srt_file = WORK_DIR / f"{job_id}.src.srt"
+            if not srt_file.exists():
+                raise RuntimeError("找不到上傳的字幕檔")
+            cues = parse_srt(srt_file.read_text(encoding="utf-8", errors="replace"))
+        elif source == "history":
+            hist = WORK_DIR / f"{history_id}.srt"
+            if not (valid_id(history_id) and hist.exists()):
+                raise RuntimeError("找不到該歷史逐字稿的字幕")
+            cues = parse_srt(hist.read_text(encoding="utf-8", errors="replace"))
+        else:
+            raise RuntimeError("未知字幕來源")
+        if not cues:
+            raise RuntimeError("沒有可校對的字幕內容（可能是無語音或空字幕）")
+        job.update(state="done", stage="字幕已就緒", progress=1.0, segments=cues)
+    except Exception as e:
+        job.update(state="error", error=str(e), stage="發生錯誤")
+
+
+@app.post("/api/burn/prepare")
+async def burn_prepare(
+    source: str = Form("auto"),       # auto | history | file
+    history_id: str = Form(""),
+    video: UploadFile = File(...),
+    srt: UploadFile | None = File(None),
+):
+    # 記憶體上限：丟掉最舊且已結束的工作
+    if len(JOBS) > 80:
+        for k in list(JOBS.keys()):
+            if len(JOBS) <= 60:
+                break
+            if JOBS[k].get("state") in ("done", "error"):
+                JOBS.pop(k, None)
+
+    job_id = uuid.uuid4().hex[:12]
+    vext = Path(video.filename or "video.mp4").suffix or ".mp4"
+    vpath = WORK_DIR / f"{job_id}.invid{vext}"
+    with open(vpath, "wb") as f:
+        shutil.copyfileobj(video.file, f)
+    if source == "file" and srt is not None and srt.filename:
+        with open(WORK_DIR / f"{job_id}.src.srt", "wb") as f:
+            shutil.copyfileobj(srt.file, f)
+
+    JOBS[job_id] = {
+        "id": job_id, "state": "running", "stage": "準備中…", "progress": 0.0,
+        "title": Path(video.filename or "video").stem,
+        "video_path": str(vpath), "error": "", "segments": [], "duration": 0,
+    }
+    threading.Thread(target=process_prepare, args=(job_id, source, history_id), daemon=True).start()
+    return {"job_id": job_id}
+
+
+@app.get("/api/burn/segments/{job_id}")
+def burn_segments(job_id: str):
+    """取回某次 prepare 產生、待校對的字幕段落。"""
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "找不到工作（可能已逾時，請重新辨識）")
+    return {"title": job.get("title"), "duration": job.get("duration", 0),
+            "segments": job.get("segments", [])}
+
+
+@app.post("/api/burn/render")
+def burn_render(payload: dict = Body(...)):
+    """用校對後的字幕燒錄影片（影片沿用 prepare 時上傳的，不需重傳）。"""
+    media_id = str(payload.get("media_id", ""))
+    if not valid_id(media_id):
+        raise HTTPException(400, "參數錯誤")
+    media = next(iter(WORK_DIR.glob(f"{media_id}.invid.*")), None)
+    if media is None:
+        raise HTTPException(404, "找不到影片（可能已逾時，請重新選擇影片）")
+
+    srt_text = cues_to_srt(payload.get("cues") or [])
+    if not srt_text.strip():
+        raise HTTPException(400, "沒有字幕內容可燒錄")
+
+    job_id = uuid.uuid4().hex[:12]
+    (WORK_DIR / f"{job_id}.sub.srt").write_text(srt_text, encoding="utf-8")
+    style = payload.get("style") if isinstance(payload.get("style"), dict) else {}
+    JOBS[job_id] = {
+        "id": job_id, "state": "running", "stage": "準備中…", "progress": 0.0,
+        "title": (JOBS.get(media_id) or {}).get("title") or media_id,
+        "burn_mode": "hard" if payload.get("mode") == "hard" else "soft",
+        "video_path": str(media), "error": "", "auto": False, "style": style,
+        "cq": _clamp_int(payload.get("cq"), 0, 51, 23),
+        "scale": _clamp_int(payload.get("scale"), 0, 4320, 0),
+    }
+    threading.Thread(target=process_burn, args=(job_id,), daemon=True).start()
+    return {"job_id": job_id}
+
+
+@app.post("/api/burn/resegment")
+def burn_resegment(payload: dict = Body(...)):
+    """依指定每行字數，對現有字幕重新自動斷句：先把相鄰相接的句子併回原語流，
+    再以新長度重切（時間依字數比例重分配）。"""
+    line_len = _clamp_int(payload.get("line_len"), 6, 40, 18)
+    segs = []
+    for c in payload.get("cues") or []:
+        text = str(c.get("text") or "").strip()
+        if not text:
+            continue
+        try:
+            s = max(0.0, float(c.get("start") or 0))
+            e = float(c.get("end") or 0)
+        except (TypeError, ValueError):
+            continue
+        if e <= s:
+            e = s + 1.2
+        segs.append((s, e, text))
+    segs.sort(key=lambda x: x[0])
+    # 相鄰且幾乎相接（間隔 < 0.4s）的句子併回原語流，讓重切能跨句重組
+    merged = []
+    for (s, e, text) in segs:
+        if merged and s - merged[-1][1] <= 0.4:
+            ps, pe, pt = merged[-1]
+            merged[-1] = (ps, e, pt + text)
+        else:
+            merged.append((s, e, text))
+    return {"segments": expand_segments(merged, line_len)}
 
 
 @app.get("/api/burn_download/{job_id}")
