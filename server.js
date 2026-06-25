@@ -175,6 +175,171 @@ function writeShortAss(text, assPath) {
   fs.writeFileSync(assPath, ass, "utf-8");
 }
 
+// 取得影片寬度（圖片疊加用，依主畫面寬度縮放 logo）
+function ffprobeWidth(src) {
+  return new Promise((res) => {
+    const pr = spawn(FFPROBE, ["-v", "error", "-select_streams", "v:0",
+      "-show_entries", "stream=width", "-of", "csv=p=0", src]);
+    let out = "";
+    pr.stdout.on("data", (c) => (out += c.toString()));
+    pr.on("close", () => res(parseInt(out.trim(), 10) || 1280));
+    pr.on("error", () => res(1280));
+  });
+}
+
+// 解析 raw ffmpeg 參數字串成 argv（支援 " 與 ' 引號）
+function parseArgString(s) {
+  const out = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(String(s || ""))) !== null) {
+    out.push(m[1] !== undefined ? m[1] : m[2] !== undefined ? m[2] : m[3]);
+  }
+  return out;
+}
+
+// 完成輸出：寫入下載紀錄並通知前端
+function finalizeToolOutput(socket, newId, outPath, title, ext) {
+  if (!fs.existsSync(outPath)) return socket.emit("tool-error", "完成但找不到輸出檔");
+  const niceName = `${title}.${ext}`;
+  downloadMeta[newId] = { filepath: outPath, title };
+  let size = 0;
+  try { size = fs.statSync(outPath).size; } catch {}
+  recordDownload({
+    id: newId, title, filename: niceName,
+    mode: ext === "mp3" || ext === "wav" ? "audio" : "video",
+    ext: "." + ext, size, ts: Date.now(), filepath: outPath,
+  });
+  socket.emit("tool-done", { id: newId, filename: niceName, downloadUrl: `/api/file/${newId}` });
+}
+
+function clampInt(v, lo, hi, def) {
+  const n = parseInt(v, 10);
+  return isNaN(n) ? def : Math.max(lo, Math.min(hi, n));
+}
+
+// 依 op + 參數組出 ffmpeg 參數（單進單出的工具；給「單次處理」與「串接」共用）
+// 回傳 {outExt, args, fallbackArgs, label, cwd}；驗證錯誤回 {error}；未知 op 回 null
+function buildToolArgs(op, p, src, newId, duration) {
+  p = p || {};
+  let outExt, args, fallbackArgs = null, label, cwd;
+  if (op === "convert") {
+    const fmt = ["mp4", "mkv", "mp3", "wav", "m4a", "flac", "opus"].includes(p.format) ? p.format : "mp4";
+    outExt = fmt;
+    label = "轉檔 " + fmt.toUpperCase();
+    if (fmt === "mp3") args = ["-i", src, "-vn", "-c:a", "libmp3lame", "-q:a", "2"];
+    else if (fmt === "wav") args = ["-i", src, "-vn", "-c:a", "pcm_s16le"];
+    else if (fmt === "m4a") args = ["-i", src, "-vn", "-c:a", "aac", "-b:a", "192k"];
+    else if (fmt === "flac") args = ["-i", src, "-vn", "-c:a", "flac"];
+    else if (fmt === "opus") args = ["-i", src, "-vn", "-c:a", "libopus", "-b:a", "160k"];
+    else args = ["-i", src, "-c", "copy"];
+  } else if (op === "fade") {
+    outExt = "mp4";
+    label = "淡入淡出";
+    const d = Math.max(0.2, Math.min(10, parseFloat(p.dur) || 1));
+    const outSt = Math.max(0, (duration || d * 2) - d).toFixed(2);
+    const vf = `fade=t=in:st=0:d=${d},fade=t=out:st=${outSt}:d=${d}`;
+    const af = `afade=t=in:st=0:d=${d},afade=t=out:st=${outSt}:d=${d}`;
+    args = ["-i", src, "-vf", vf, "-af", af, "-c:v", "h264_nvenc", "-cq", "23", "-c:a", "aac", "-movflags", "+faststart"];
+    fallbackArgs = ["-y", "-i", src, "-vf", vf, "-af", af, "-c:v", "libx264", "-crf", "20", "-c:a", "aac", "-movflags", "+faststart"];
+  } else if (op === "vocal") {
+    outExt = "mp4";
+    label = "去人聲";
+    args = ["-i", src, "-c:v", "copy", "-af", "pan=stereo|c0=c0-c1|c1=c1-c0", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"];
+  } else if (op === "audioclip") {
+    outExt = "mp3";
+    label = "音訊片段";
+    const ss = String(p.start || "0").trim() || "0";
+    const toArg = String(p.end || "").trim() ? ["-to", String(p.end).trim()] : [];
+    args = ["-ss", ss, ...toArg, "-i", src, "-vn", "-c:a", "libmp3lame", "-q:a", "2"];
+  } else if (op === "watermark") {
+    outExt = "mp4";
+    label = "浮水印";
+    const text = String(p.text || "").trim().slice(0, 200);
+    if (!text) return { error: "請先輸入浮水印文字" };
+    fs.writeFileSync(path.join(DOWNLOAD_DIR, `${newId}.wm.txt`), text, "utf-8");
+    cwd = DOWNLOAD_DIR;
+    const fs2 = clampInt(p.size, 10, 200, 32);
+    const pos = {
+      tl: "x=24:y=24", tr: "x=w-tw-24:y=24", bl: "x=24:y=h-th-24",
+      br: "x=w-tw-24:y=h-th-24", center: "x=(w-tw)/2:y=(h-th)/2", bottom: "x=(w-tw)/2:y=h-th-30",
+    }[p.pos] || "x=(w-tw)/2:y=h-th-30";
+    const color = { white: "white", black: "black", yellow: "yellow", red: "red" }[p.color] || "white";
+    const vf = `drawtext=fontfile='${FONT}':textfile=${newId}.wm.txt:${pos}:fontsize=${fs2}:fontcolor=${color}@0.9:box=1:boxcolor=black@0.4:boxborderw=8`;
+    args = ["-i", src, "-vf", vf, "-c:v", "h264_nvenc", "-cq", "23", "-c:a", "copy", "-movflags", "+faststart"];
+    fallbackArgs = ["-y", "-i", src, "-vf", vf, "-c:v", "libx264", "-crf", "20", "-c:a", "copy", "-movflags", "+faststart"];
+  } else if (op === "compress") {
+    outExt = "mp4";
+    label = "壓縮";
+    const cq = { high: "23", medium: "28", low: "33" }[p.quality] || "28";
+    const vf = p.scale && p.scale !== "keep" ? ["-vf", "scale=-2:" + clampInt(p.scale, 144, 2160, 720)] : [];
+    args = ["-i", src, "-c:v", "h264_nvenc", "-cq", cq, ...vf, "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"];
+    fallbackArgs = ["-y", "-i", src, "-c:v", "libx264", "-crf", cq, ...vf, "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"];
+  } else if (op === "gif") {
+    outExt = "gif";
+    label = "GIF";
+    const fps = clampInt(p.fps, 1, 30, 12);
+    const w = clampInt(p.width, 64, 1024, 400);
+    const ss = String(p.start || "0").trim() || "0";
+    const toArg = String(p.end || "").trim() ? ["-to", String(p.end).trim()] : [];
+    args = ["-ss", ss, ...toArg, "-i", src, "-vf",
+      `fps=${fps},scale=${w}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse`];
+  } else if (op === "thumb") {
+    outExt = "jpg";
+    label = "縮圖";
+    args = ["-ss", String(p.time || "0").trim() || "0", "-i", src, "-frames:v", "1", "-q:v", "2"];
+  } else if (op === "sheet") {
+    outExt = "jpg";
+    label = "九宮格預覽";
+    const rate = duration > 0 ? Math.max(0.05, 9 / duration) : 1;
+    args = ["-i", src, "-frames:v", "1", "-vf", `fps=${rate.toFixed(4)},scale=360:-1,tile=3x3`];
+  } else if (op === "normalize") {
+    outExt = "mp4";
+    label = "音量正規化";
+    args = ["-i", src, "-c:v", "copy", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
+      "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"];
+  } else if (op === "vertical") {
+    outExt = "mp4";
+    label = "直式短影音";
+    const vf = p.fit === "crop"
+      ? "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
+      : "split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=20[bg];[b]scale=1080:1920:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2";
+    args = ["-i", src, "-vf", vf, "-c:a", "copy", "-c:v", "h264_nvenc", "-cq", "25", "-movflags", "+faststart"];
+    fallbackArgs = ["-y", "-i", src, "-vf", vf, "-c:a", "copy", "-c:v", "libx264", "-crf", "23", "-movflags", "+faststart"];
+  } else if (op === "rotate") {
+    outExt = "mp4";
+    label = "旋轉";
+    const vf = p.dir === "ccw" ? "transpose=2" : p.dir === "180" ? "transpose=1,transpose=1" : "transpose=1";
+    args = ["-i", src, "-vf", vf, "-c:a", "copy", "-c:v", "h264_nvenc", "-cq", "23", "-movflags", "+faststart"];
+    fallbackArgs = ["-y", "-i", src, "-vf", vf, "-c:a", "copy", "-c:v", "libx264", "-crf", "20", "-movflags", "+faststart"];
+  } else if (op === "speed") {
+    outExt = "mp4";
+    label = "變速";
+    const rate = ["0.5", "1.5", "2"].includes(String(p.rate)) ? String(p.rate) : "2";
+    args = ["-i", src, "-vf", `setpts=PTS/${rate}`, "-af", `atempo=${rate}`,
+      "-c:v", "h264_nvenc", "-cq", "23", "-c:a", "aac", "-movflags", "+faststart"];
+    fallbackArgs = ["-y", "-i", src, "-vf", `setpts=PTS/${rate}`, "-af", `atempo=${rate}`,
+      "-c:v", "libx264", "-crf", "20", "-c:a", "aac", "-movflags", "+faststart"];
+  } else if (op === "trim") {
+    outExt = "mp4";
+    label = "裁切";
+    const ss = String(p.start || "0").trim() || "0";
+    const toArg = String(p.end || "").trim() ? ["-to", String(p.end).trim()] : [];
+    args = ["-i", src, "-ss", ss, ...toArg, "-c:v", "h264_nvenc", "-cq", "23", "-c:a", "aac", "-movflags", "+faststart"];
+    fallbackArgs = ["-y", "-i", src, "-ss", ss, ...toArg, "-c:v", "libx264", "-crf", "20", "-c:a", "aac", "-movflags", "+faststart"];
+  } else if (op === "raw") {
+    const fmt = ["mp4", "mkv", "webm", "mov", "gif", "mp3", "wav", "m4a", "jpg", "png"].includes(p.format) ? p.format : "mp4";
+    outExt = fmt;
+    label = "Raw 指令";
+    const userArgs = parseArgString(p.args);
+    if (!userArgs.length) return { error: "請輸入 ffmpeg 參數（接在 -i 來源 之後）" };
+    args = ["-i", src, ...userArgs];
+  } else {
+    return null;
+  }
+  return { outExt, args, fallbackArgs, label, cwd };
+}
+
 // 從瀏覽器讀 cookies（下載私人 / 需登入內容用）
 const VALID_BROWSERS = ["chrome", "edge", "firefox", "brave", "opera", "vivaldi", "chromium"];
 function cookieArgs(browser) {
@@ -567,10 +732,6 @@ io.on("connection", (socket) => {
     const baseTitle = meta.title || sourceId;
     const newId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const p = params || {};
-    const clampInt = (v, lo, hi, def) => {
-      const n = parseInt(v, 10);
-      return isNaN(n) ? def : Math.max(lo, Math.min(hi, n));
-    };
     const duration = await ffprobeDuration(src);
 
     // 特例：章節切割（輸出多段，各自進下載紀錄）
@@ -606,112 +767,10 @@ io.on("connection", (socket) => {
       return;
     }
 
-    let outExt, args, fallbackArgs = null, label, cwd;
-    if (op === "convert") {
-      const fmt = ["mp4", "mkv", "mp3", "wav", "m4a", "flac", "opus"].includes(p.format) ? p.format : "mp4";
-      outExt = fmt;
-      label = "轉檔 " + fmt.toUpperCase();
-      if (fmt === "mp3") args = ["-i", src, "-vn", "-c:a", "libmp3lame", "-q:a", "2"];
-      else if (fmt === "wav") args = ["-i", src, "-vn", "-c:a", "pcm_s16le"];
-      else if (fmt === "m4a") args = ["-i", src, "-vn", "-c:a", "aac", "-b:a", "192k"];
-      else if (fmt === "flac") args = ["-i", src, "-vn", "-c:a", "flac"];
-      else if (fmt === "opus") args = ["-i", src, "-vn", "-c:a", "libopus", "-b:a", "160k"];
-      else args = ["-i", src, "-c", "copy"];
-    } else if (op === "fade") {
-      outExt = "mp4";
-      label = "淡入淡出";
-      const d = Math.max(0.2, Math.min(10, parseFloat(p.dur) || 1));
-      const outSt = Math.max(0, (duration || d * 2) - d).toFixed(2);
-      const vf = `fade=t=in:st=0:d=${d},fade=t=out:st=${outSt}:d=${d}`;
-      const af = `afade=t=in:st=0:d=${d},afade=t=out:st=${outSt}:d=${d}`;
-      args = ["-i", src, "-vf", vf, "-af", af, "-c:v", "h264_nvenc", "-cq", "23", "-c:a", "aac", "-movflags", "+faststart"];
-      fallbackArgs = ["-y", "-i", src, "-vf", vf, "-af", af, "-c:v", "libx264", "-crf", "20", "-c:a", "aac", "-movflags", "+faststart"];
-    } else if (op === "vocal") {
-      outExt = "mp4";
-      label = "去人聲";
-      args = ["-i", src, "-c:v", "copy", "-af", "pan=stereo|c0=c0-c1|c1=c1-c0", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"];
-    } else if (op === "audioclip") {
-      outExt = "mp3";
-      label = "音訊片段";
-      const ss = String(p.start || "0").trim() || "0";
-      const toArg = String(p.end || "").trim() ? ["-to", String(p.end).trim()] : [];
-      args = ["-ss", ss, ...toArg, "-i", src, "-vn", "-c:a", "libmp3lame", "-q:a", "2"];
-    } else if (op === "watermark") {
-      outExt = "mp4";
-      label = "浮水印";
-      const text = String(p.text || "").trim().slice(0, 200);
-      if (!text) {
-        socket.emit("tool-error", "請先輸入浮水印文字");
-        return;
-      }
-      // 文字寫到檔案、用相對 textfile 引用（避開 Windows 路徑跳脫），cwd 設為 downloads
-      fs.writeFileSync(path.join(DOWNLOAD_DIR, `${newId}.wm.txt`), text, "utf-8");
-      cwd = DOWNLOAD_DIR;
-      const fs2 = clampInt(p.size, 10, 200, 32);
-      const pos = {
-        tl: "x=24:y=24", tr: "x=w-tw-24:y=24", bl: "x=24:y=h-th-24",
-        br: "x=w-tw-24:y=h-th-24", center: "x=(w-tw)/2:y=(h-th)/2", bottom: "x=(w-tw)/2:y=h-th-30",
-      }[p.pos] || "x=(w-tw)/2:y=h-th-30";
-      const color = { white: "white", black: "black", yellow: "yellow", red: "red" }[p.color] || "white";
-      const vf = `drawtext=fontfile='${FONT}':textfile=${newId}.wm.txt:${pos}:fontsize=${fs2}:fontcolor=${color}@0.9:box=1:boxcolor=black@0.4:boxborderw=8`;
-      args = ["-i", src, "-vf", vf, "-c:v", "h264_nvenc", "-cq", "23", "-c:a", "copy", "-movflags", "+faststart"];
-      fallbackArgs = ["-y", "-i", src, "-vf", vf, "-c:v", "libx264", "-crf", "20", "-c:a", "copy", "-movflags", "+faststart"];
-    } else if (op === "compress") {
-      outExt = "mp4";
-      label = "壓縮";
-      const cq = { high: "23", medium: "28", low: "33" }[p.quality] || "28";
-      const vf = p.scale && p.scale !== "keep" ? ["-vf", "scale=-2:" + clampInt(p.scale, 144, 2160, 720)] : [];
-      args = ["-i", src, "-c:v", "h264_nvenc", "-cq", cq, ...vf, "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"];
-      fallbackArgs = ["-y", "-i", src, "-c:v", "libx264", "-crf", cq, ...vf, "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"];
-    } else if (op === "gif") {
-      outExt = "gif";
-      label = "GIF";
-      const fps = clampInt(p.fps, 1, 30, 12);
-      const w = clampInt(p.width, 64, 1024, 400);
-      const ss = String(p.start || "0").trim() || "0";
-      const toArg = String(p.end || "").trim() ? ["-to", String(p.end).trim()] : [];
-      args = ["-ss", ss, ...toArg, "-i", src, "-vf",
-        `fps=${fps},scale=${w}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse`];
-    } else if (op === "thumb") {
-      outExt = "jpg";
-      label = "縮圖";
-      args = ["-ss", String(p.time || "0").trim() || "0", "-i", src, "-frames:v", "1", "-q:v", "2"];
-    } else if (op === "sheet") {
-      outExt = "jpg";
-      label = "九宮格預覽";
-      const rate = duration > 0 ? Math.max(0.05, 9 / duration) : 1;
-      args = ["-i", src, "-frames:v", "1", "-vf", `fps=${rate.toFixed(4)},scale=360:-1,tile=3x3`];
-    } else if (op === "normalize") {
-      outExt = "mp4";
-      label = "音量正規化";
-      args = ["-i", src, "-c:v", "copy", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
-        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"];
-    } else if (op === "vertical") {
-      outExt = "mp4";
-      label = "直式短影音";
-      const vf = p.fit === "crop"
-        ? "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
-        : "split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=20[bg];[b]scale=1080:1920:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2";
-      args = ["-i", src, "-vf", vf, "-c:a", "copy", "-c:v", "h264_nvenc", "-cq", "25", "-movflags", "+faststart"];
-      fallbackArgs = ["-y", "-i", src, "-vf", vf, "-c:a", "copy", "-c:v", "libx264", "-crf", "23", "-movflags", "+faststart"];
-    } else if (op === "rotate") {
-      outExt = "mp4";
-      label = "旋轉";
-      const vf = p.dir === "ccw" ? "transpose=2" : p.dir === "180" ? "transpose=1,transpose=1" : "transpose=1";
-      args = ["-i", src, "-vf", vf, "-c:a", "copy", "-c:v", "h264_nvenc", "-cq", "23", "-movflags", "+faststart"];
-      fallbackArgs = ["-y", "-i", src, "-vf", vf, "-c:a", "copy", "-c:v", "libx264", "-crf", "20", "-movflags", "+faststart"];
-    } else if (op === "speed") {
-      outExt = "mp4";
-      label = "變速";
-      const rate = ["0.5", "1.5", "2"].includes(String(p.rate)) ? String(p.rate) : "2";
-      args = ["-i", src, "-vf", `setpts=PTS/${rate}`, "-af", `atempo=${rate}`,
-        "-c:v", "h264_nvenc", "-cq", "23", "-c:a", "aac", "-movflags", "+faststart"];
-      fallbackArgs = ["-y", "-i", src, "-vf", `setpts=PTS/${rate}`, "-af", `atempo=${rate}`,
-        "-c:v", "libx264", "-crf", "20", "-c:a", "aac", "-movflags", "+faststart"];
-    } else {
-      socket.emit("tool-error", "未知操作");
-      return;
-    }
+    const built = buildToolArgs(op, p, src, newId, duration);
+    if (built === null) { socket.emit("tool-error", "未知操作"); return; }
+    if (built.error) { socket.emit("tool-error", built.error); return; }
+    let { outExt, args, fallbackArgs, label, cwd } = built;
 
     const outPath = path.join(DOWNLOAD_DIR, `${newId}.${outExt}`);
     const fullArgs = ["-y", ...args, outPath];
@@ -852,6 +911,126 @@ io.on("connection", (socket) => {
       cleanup();
       if (e && e.cancelled) socket.emit("tool-cancelled");
       else socket.emit("tool-error", "自動短影音失敗：" + ((e && e.message) || "未知錯誤"));
+    }
+  });
+
+  // 圖片/Logo 疊加：把上傳的圖片貼到影片角落（可調大小、透明度、位置）
+  socket.on("overlay", async (opts) => {
+    const { sourceId, image, imageName, pos, scale, opacity, margin } = opts || {};
+    const meta = downloadMeta[sourceId];
+    if (!meta || !fs.existsSync(meta.filepath)) return socket.emit("tool-error", "找不到來源影片，請重新選擇");
+    if (!image) return socket.emit("tool-error", "請先選擇要疊加的圖片");
+    const newId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const baseTitle = meta.title || sourceId;
+    const ext = (path.extname(imageName || "") || ".png").toLowerCase();
+    const logo = path.join(DOWNLOAD_DIR, `${newId}.logo${/^\.(png|jpe?g|webp|gif|bmp)$/.test(ext) ? ext : ".png"}`);
+    const outPath = path.join(DOWNLOAD_DIR, `${newId}.mp4`);
+    const cleanup = () => { try { fs.unlinkSync(logo); } catch {} };
+    try {
+      fs.writeFileSync(logo, Buffer.from(image));
+      const w = await ffprobeWidth(meta.filepath);
+      const sc = Math.max(2, Math.min(100, parseInt(scale, 10) || 18));
+      const px = Math.max(16, Math.round((w * sc) / 100));
+      const alpha = Math.max(0, Math.min(1, (parseInt(opacity, 10) || 100) / 100));
+      const M = Math.max(0, Math.min(400, parseInt(margin, 10) || 24));
+      const POS = { tl: `${M}:${M}`, tr: `W-w-${M}:${M}`, bl: `${M}:H-h-${M}`,
+        br: `W-w-${M}:H-h-${M}`, center: `(W-w)/2:(H-h)/2` }[pos] || `W-w-${M}:${M}`;
+      const fc = `[1:v]format=rgba,colorchannelmixer=aa=${alpha.toFixed(3)},scale=${px}:-1[lg];[0:v][lg]overlay=${POS}[v]`;
+      const base = ["-y", "-v", "error", "-i", meta.filepath, "-i", logo, "-filter_complex", fc,
+        "-map", "[v]", "-map", "0:a?", "-c:a", "copy", "-movflags", "+faststart"];
+      socket.emit("tool-progress", { percent: 25 });
+      try {
+        await ffmpegStep([...base, "-c:v", "h264_nvenc", "-cq", "23", outPath], socket);
+      } catch (e) {
+        if (e && e.cancelled) throw e;
+        await ffmpegStep([...base, "-c:v", "libx264", "-crf", "20", outPath], socket);
+      }
+      cleanup();
+      finalizeToolOutput(socket, newId, outPath, `${baseTitle} (浮水印圖)`, "mp4");
+    } catch (e) {
+      cleanup();
+      if (e && e.cancelled) socket.emit("tool-cancelled");
+      else socket.emit("tool-error", "圖片疊加失敗：" + ((e && e.message) || "未知錯誤"));
+    }
+  });
+
+  // 混音 / 換背景音樂：把下載過的音樂混入或取代影片聲音（可調音量、淡入淡出）
+  socket.on("audiomix", async (opts) => {
+    const { sourceId, bgmId, mode, origVol, bgmVol, fade } = opts || {};
+    const meta = downloadMeta[sourceId];
+    if (!meta || !fs.existsSync(meta.filepath)) return socket.emit("tool-error", "找不到來源影片，請重新選擇");
+    const bgm = bgmId && downloadMeta[bgmId] && fs.existsSync(downloadMeta[bgmId].filepath) ? downloadMeta[bgmId] : null;
+    if (!bgm) return socket.emit("tool-error", "請選擇背景音樂（需先在「影片下載」下載過音檔）");
+    const newId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const baseTitle = meta.title || sourceId;
+    const outPath = path.join(DOWNLOAD_DIR, `${newId}.mp4`);
+    try {
+      const dur = await ffprobeDuration(meta.filepath);
+      const bv = Math.max(0, Math.min(3, (parseInt(bgmVol, 10) || 50) / 100));
+      const ov = Math.max(0, Math.min(3, (parseInt(origVol, 10) || 100) / 100));
+      const fo = Math.max(0.3, (dur || 2) - 1.2).toFixed(2);
+      const tail = fade ? `,afade=t=in:st=0:d=0.4,afade=t=out:st=${fo}:d=1.2` : "";
+      let fc;
+      if (mode === "replace") {
+        fc = `[1:a]volume=${bv}${tail}[a]`;
+      } else {
+        fc = `[0:a]volume=${ov}[a0];[1:a]volume=${bv}[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0,volume=2${tail}[a]`;
+      }
+      socket.emit("tool-progress", { percent: 25 });
+      await ffmpegStep(["-y", "-v", "error", "-i", meta.filepath, "-stream_loop", "-1", "-i", bgm.filepath,
+        "-filter_complex", fc, "-map", "0:v:0", "-map", "[a]", "-t", String(dur || 0.1),
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outPath], socket);
+      finalizeToolOutput(socket, newId, outPath, `${baseTitle} (${mode === "replace" ? "換配樂" : "混音"})`, "mp4");
+    } catch (e) {
+      if (e && e.cancelled) socket.emit("tool-cancelled");
+      else socket.emit("tool-error", "混音失敗：" + ((e && e.message) || "未知錯誤"));
+    }
+  });
+
+  // 一鍵串接：多個單進單出的工具依序處理，前一步輸出當下一步輸入；只留最終結果
+  socket.on("chain", async (opts) => {
+    const { sourceId, steps } = opts || {};
+    const meta = downloadMeta[sourceId];
+    if (!meta || !fs.existsSync(meta.filepath)) return socket.emit("tool-error", "找不到來源影片，請重新選擇");
+    if (!Array.isArray(steps) || !steps.length) return socket.emit("tool-error", "請先加入至少一個步驟");
+    const chainId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const baseTitle = meta.title || sourceId;
+    let cur = meta.filepath;
+    const temps = [];     // 中間檔，最後刪掉（不含原始來源與最終輸出）
+    const labels = [];
+    try {
+      for (let i = 0; i < steps.length; i++) {
+        const { op, params } = steps[i] || {};
+        const stepId = `${chainId}_s${i}`;
+        const dur = await ffprobeDuration(cur);
+        const built = buildToolArgs(op, params, cur, stepId, dur);
+        if (built === null) throw new Error(`第 ${i + 1} 步：未知操作`);
+        if (built.error) throw new Error(`第 ${i + 1} 步：${built.error}`);
+        const outPath = path.join(DOWNLOAD_DIR, `${stepId}.${built.outExt}`);
+        const base = ["-y", ...built.args, outPath];
+        const fb = built.fallbackArgs ? [...built.fallbackArgs, outPath] : null;
+        socket.emit("tool-progress", { percent: Math.round((i / steps.length) * 100), stage: `串接中… 第 ${i + 1}/${steps.length} 步：${built.label}` });
+        try {
+          await ffmpegStep(base, socket, built.cwd);
+        } catch (e) {
+          if (e && e.cancelled) throw e;
+          if (fb) await ffmpegStep(fb, socket, built.cwd);
+          else throw e;
+        }
+        if (!fs.existsSync(outPath)) throw new Error(`第 ${i + 1} 步（${built.label}）沒有產生輸出`);
+        labels.push(built.label);
+        if (cur !== meta.filepath) temps.push(cur);   // 上一個中間檔可刪
+        cur = outPath;
+      }
+      for (const t of temps) { try { fs.unlinkSync(t); } catch {} }
+      const finalExt = path.extname(cur).slice(1) || "mp4";
+      socket.emit("tool-progress", { percent: 99, stage: "完成" });
+      finalizeToolOutput(socket, `${chainId}_out`, cur, `${baseTitle} (串接 ${labels.length} 步)`, finalExt);
+    } catch (e) {
+      for (const t of temps) { try { fs.unlinkSync(t); } catch {} }
+      try { if (cur !== meta.filepath) fs.unlinkSync(cur); } catch {}
+      if (e && e.cancelled) socket.emit("tool-cancelled");
+      else socket.emit("tool-error", "串接失敗：" + ((e && e.message) || "未知錯誤"));
     }
   });
 });
