@@ -54,9 +54,20 @@ window.toast = (msg, type = "ok") => {
   }, 2600);
 };
 
+// 全域錯誤監聽，避免任何未捕捉錯誤靜音
+window.addEventListener("error", (e) => {
+  if (window.toast) window.toast("畫面錯誤: " + (e.message || e), "err");
+});
+window.addEventListener("unhandledrejection", (e) => {
+  const msg = e.reason ? (e.reason.message || String(e.reason)) : "未知的網路或請求拒絕";
+  if (window.toast) window.toast("請求失敗: " + msg, "err");
+});
+
 (() => {
   const $ = (sel) => document.querySelector(sel);
-  const socket = io();
+  // socket.io 可能因 server 尚未就緒而失敗，用 try/catch 隔離，不影響解析按鈕
+  let _io = null;
+  try { if (typeof io === "function") _io = io(); } catch {}
 
   // Elements
   const urlInput = $("#urlInput");
@@ -90,32 +101,7 @@ window.toast = (msg, type = "ok") => {
   const doneDownloadLink = $("#doneDownloadLink");
   const newDownloadBtn = $("#newDownloadBtn");
 
-  // --- Auth Check ---
-  const authOverlay = $("#authOverlay");
-  const authInput = $("#authInput");
-  const authBtn = $("#authBtn");
-  const authError = $("#authError");
 
-  if (localStorage.getItem("ytgrab_auth") === "泥鰍") {
-    authOverlay.classList.add("unlocked");
-  }
-
-  function checkAuth() {
-    if (authInput.value.trim() === "泥鰍") {
-      localStorage.setItem("ytgrab_auth", "泥鰍");
-      authError.classList.add("hidden");
-      authOverlay.classList.add("unlocked");
-    } else {
-      authError.classList.remove("hidden");
-      authInput.value = "";
-      authInput.focus();
-    }
-  }
-
-  authBtn.addEventListener("click", checkAuth);
-  authInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") checkAuth();
-  });
 
   let currentMode = "video";
   let currentQuality = null;
@@ -142,15 +128,21 @@ window.toast = (msg, type = "ok") => {
 
   // --- Fetch Info ---
   fetchBtn.addEventListener("click", async () => {
-    const url = urlInput.value.trim();
-    if (!url) return urlInput.focus();
+    let url = urlInput.value.trim();
+    if (!url) {
+      if (window.toast) window.toast("請先貼上影片網址！", "err");
+      return urlInput.focus();
+    }
 
     const detected = detectPlatform(url);
     if (!detected.supported) {
       renderPlatformStatus(url);
-      alert("錯誤：" + detected.message);
+      if (window.toast) window.toast("錯誤：" + detected.message, "err");
       return;
     }
+
+    url = detected.url || url;
+    urlInput.value = url;
 
     currentUrl = url;
     showOnly("loading");
@@ -161,16 +153,16 @@ window.toast = (msg, type = "ok") => {
       const res = await fetch(`/api/info?url=${encodeURIComponent(url)}${ck ? "&cookies=" + ck : ""}`);
       const data = await res.json();
 
-      if (!res.ok) throw new Error(data.error);
+      if (!res.ok) throw new Error(data.error || "無法解析影片資訊");
 
       // Populate
       currentPlatform = data.platform || detected.label;
-      thumbnail.src = data.thumbnail;
-      videoTitle.textContent = data.title;
-      duration.textContent = formatDuration(data.duration);
-      platformChip.textContent = currentPlatform;
-      uploader.textContent = data.uploader || "未知";
-      views.textContent = data.view_count
+      if (thumbnail) thumbnail.src = data.thumbnail || "";
+      if (videoTitle) videoTitle.textContent = data.title || "未命名影片";
+      if (duration) duration.textContent = formatDuration(data.duration);
+      if (platformChip) platformChip.textContent = currentPlatform;
+      if (uploader) uploader.textContent = data.uploader || "未知";
+      if (views) views.textContent = data.view_count
         ? Number(data.view_count).toLocaleString() + " 次觀看"
         : "--";
 
@@ -179,8 +171,9 @@ window.toast = (msg, type = "ok") => {
       renderQuality();
 
       showOnly("info");
+      if (window.toast) window.toast("影片解析成功！", "ok");
     } catch (err) {
-      alert("錯誤：" + (err.message || "無法取得影片資訊"));
+      if (window.toast) window.toast("解析失敗：" + (err.message || "無法取得影片資訊，請確認網址或網路連線"), "err");
       showOnly("input");
     } finally {
       fetchBtn.disabled = false;
@@ -202,72 +195,135 @@ window.toast = (msg, type = "ok") => {
 
   // --- Quality ---
   function renderQuality() {
-    qualityOptions.innerHTML = "";
-    currentQuality = null;
-    const heights = [2160, 1440, 1080, 720, 480, 360];
-    const labels = {
-      2160: "4K",
-      1440: "2K",
-      1080: "1080p",
-      720: "720p",
-      480: "480p",
-      360: "360p",
-    };
-
-    const available = heights.filter((h) =>
-      videoFormats.some((f) => f.height >= h)
-    );
-
-    if (available.length === 0) {
-      available.push(
-        ...new Set(videoFormats.map((f) => f.height).sort((a, b) => b - a))
-      );
-    }
-
-    if (available.length === 0) {
-      const chip = document.createElement("button");
-      chip.className = "quality-chip active";
-      chip.textContent = "最佳";
-      chip.dataset.quality = "";
+    if (!qualityOptions) return;
+    try {
+      qualityOptions.innerHTML = "";
       currentQuality = null;
-      qualityOptions.appendChild(chip);
-      return;
-    }
+      videoFormats = Array.isArray(videoFormats) ? videoFormats : [];
+      const heights = [2160, 1440, 1080, 720, 480, 360];
+      const labels = {
+        2160: "4K",
+        1440: "2K",
+        1080: "1080p",
+        720: "720p",
+        480: "480p",
+        360: "360p",
+      };
 
-    available.forEach((h, i) => {
-      const chip = document.createElement("button");
-      chip.className = "quality-chip" + (i === 0 ? " active" : "");
-      chip.textContent = labels[h] || `${h}p`;
-      chip.dataset.quality = h;
-      if (i === 0) currentQuality = h;
+      const available = heights.filter((h) =>
+        videoFormats.some((f) => f && f.height >= h)
+      );
 
-      chip.addEventListener("click", () => {
-        document
-          .querySelectorAll(".quality-chip")
-          .forEach((c) => c.classList.remove("active"));
-        chip.classList.add("active");
-        currentQuality = h;
+      if (available.length === 0) {
+        available.push(
+          ...new Set(videoFormats.filter((f) => f && f.height).map((f) => f.height).sort((a, b) => b - a))
+        );
+      }
+
+      if (available.length === 0) {
+        const chip = document.createElement("button");
+        chip.className = "quality-chip active";
+        chip.textContent = "最佳";
+        chip.dataset.quality = "";
+        currentQuality = null;
+        qualityOptions.appendChild(chip);
+        return;
+      }
+
+      available.forEach((h, i) => {
+        const chip = document.createElement("button");
+        chip.className = "quality-chip" + (i === 0 ? " active" : "");
+        chip.textContent = labels[h] || `${h}p`;
+        chip.dataset.quality = h;
+        if (i === 0) currentQuality = h;
+
+        chip.addEventListener("click", () => {
+          document
+            .querySelectorAll(".quality-chip")
+            .forEach((c) => c.classList.remove("active"));
+          chip.classList.add("active");
+          currentQuality = h;
+        });
+
+        qualityOptions.appendChild(chip);
       });
 
-      qualityOptions.appendChild(chip);
-    });
-
-    // 套用設定的預設畫質（若該畫質可選）
-    const sv = window.ytgrabSettings ? window.ytgrabSettings() : null;
-    if (sv && sv.dlQuality !== undefined) {
-      const want = String(sv.dlQuality);
-      const chips = [...qualityOptions.querySelectorAll(".quality-chip")];
-      const match = chips.find((c) => c.dataset.quality === want);
-      if (match) {
-        chips.forEach((c) => c.classList.remove("active"));
-        match.classList.add("active");
-        currentQuality = want === "" ? null : Number(want);
+      // 套用設定的預設畫質（若該畫質可選）
+      const sv = window.ytgrabSettings ? window.ytgrabSettings() : null;
+      if (sv && sv.dlQuality !== undefined) {
+        const want = String(sv.dlQuality);
+        const chips = [...qualityOptions.querySelectorAll(".quality-chip")];
+        const match = chips.find((c) => c.dataset.quality === want);
+        if (match) {
+          chips.forEach((c) => c.classList.remove("active"));
+          match.classList.add("active");
+          currentQuality = want === "" ? null : Number(want);
+        }
       }
+    } catch (err) {
+      console.error("renderQuality failed:", err);
     }
   }
 
-  // --- Download ---
+  // --- Socket & Download ---
+  function getSocket() {
+    if (_io) return _io;
+    try {
+      if (typeof io === "function") {
+        _io = io();
+        setupSocketEvents(_io);
+      }
+    } catch (e) {
+      console.error("Socket.io init error:", e);
+    }
+    return _io;
+  }
+
+  function setupSocketEvents(s) {
+    if (!s || s._eventsBound) return;
+    s._eventsBound = true;
+
+    s.on("progress", (data) => {
+      progressBar.style.width = data.percent + "%";
+      progressPercent.textContent = data.percent.toFixed(1) + "%";
+      progressSize.textContent = data.size || "--";
+      progressSpeed.textContent = data.speed || "--";
+      progressEta.textContent = data.eta ? `ETA ${data.eta}` : "--";
+    });
+
+    s.on("log", (text) => {
+      logArea.textContent += text;
+      logArea.scrollTop = logArea.scrollHeight;
+    });
+
+    s.on("done", (data) => {
+      showOnly("done");
+      doneFilename.textContent = data.filename;
+      doneDownloadLink.href = data.downloadUrl;
+      if (window.loadDownloads) window.loadDownloads();
+      window.notify("下載完成", data.filename);
+    });
+
+    s.on("error", (msg) => {
+      if (window.toast) window.toast("下載失敗：" + msg, "err");
+      showOnly("info");
+    });
+
+    s.on("cancelled", () => {
+      showOnly("info");
+      if (window.toast) window.toast("已取消下載");
+    });
+  }
+
+  // 嘗試在載入時先初始化 Socket
+  getSocket();
+
   downloadBtn.addEventListener("click", () => {
+    const s = getSocket();
+    if (!s) {
+      if (window.toast) window.toast("伺服器連線失敗，請稍後再試", "err");
+      return;
+    }
     window.notifyAsk();
     showOnly("progress");
     progressBar.style.width = "0%";
@@ -280,7 +336,7 @@ window.toast = (msg, type = "ok") => {
 
     const cs = $("#clipStart");
     const ce = $("#clipEnd");
-    socket.emit("download", {
+    s.emit("download", {
       url: currentUrl,
       mode: currentMode,
       quality: currentMode === "video" ? currentQuality : null,
@@ -291,39 +347,13 @@ window.toast = (msg, type = "ok") => {
     });
   });
 
-  // --- Socket Events ---
-  socket.on("progress", (data) => {
-    progressBar.style.width = data.percent + "%";
-    progressPercent.textContent = data.percent.toFixed(1) + "%";
-    progressSize.textContent = data.size || "--";
-    progressSpeed.textContent = data.speed || "--";
-    progressEta.textContent = data.eta ? `ETA ${data.eta}` : "--";
-  });
-
-  socket.on("log", (text) => {
-    logArea.textContent += text;
-    logArea.scrollTop = logArea.scrollHeight;
-  });
-
-  socket.on("done", (data) => {
-    showOnly("done");
-    doneFilename.textContent = data.filename;
-    doneDownloadLink.href = data.downloadUrl;
-    if (window.loadDownloads) window.loadDownloads();
-    window.notify("下載完成", data.filename);
-  });
-
-  socket.on("error", (msg) => {
-    alert("下載失敗：" + msg);
-    showOnly("info");
-  });
-
-  socket.on("cancelled", () => {
-    showOnly("info");
-    if (window.toast) window.toast("已取消下載");
-  });
-
-  $("#cancelDownloadBtn").addEventListener("click", () => socket.emit("cancel"));
+  const cancelBtn = $("#cancelDownloadBtn");
+  if (cancelBtn) {
+    cancelBtn.addEventListener("click", () => {
+      const s = getSocket();
+      if (s) s.emit("cancel");
+    });
+  }
 
   // --- New Download ---
   newDownloadBtn.addEventListener("click", () => {
@@ -373,19 +403,24 @@ window.toast = (msg, type = "ok") => {
         label: "等待連結",
         supported: true,
         tone: "neutral",
-        message: "支援 YouTube、Facebook Reels、Instagram Reels / 單篇影片。Threads 目前暫不支援。",
+        message: "支援 YouTube、Facebook Reels、Instagram Reels、TikTok 等多平台影片。",
       };
+    }
+
+    let urlToParse = rawUrl.trim();
+    if (!/^https?:\/\//i.test(urlToParse)) {
+      urlToParse = "https://" + urlToParse;
     }
 
     let host = "";
     try {
-      host = new URL(rawUrl).hostname.replace(/^www\./, "").toLowerCase();
+      host = new URL(urlToParse).hostname.replace(/^www\./, "").toLowerCase();
     } catch {
       return {
         label: "網址格式錯誤",
         supported: false,
         tone: "bad",
-        message: "請貼上完整網址，例如 https://www.facebook.com/reel/...",
+        message: "請貼上有效的影片網址，例如 https://www.youtube.com/watch?v=...",
       };
     }
 
@@ -399,22 +434,23 @@ window.toast = (msg, type = "ok") => {
     }
 
     if (host.includes("youtube.com") || host.includes("youtu.be")) {
-      return { label: "YouTube", supported: true, tone: "good", message: "支援 YouTube 影片與 Shorts。" };
+      return { label: "YouTube", supported: true, tone: "good", message: "支援 YouTube 影片與 Shorts。", url: urlToParse };
     }
 
     if (host.includes("facebook.com") || host.includes("fb.watch")) {
-      return { label: "Facebook", supported: true, tone: "good", message: "支援 Facebook Reels 與公開影片。" };
+      return { label: "Facebook", supported: true, tone: "good", message: "支援 Facebook Reels 與公開影片。", url: urlToParse };
     }
 
     if (host.includes("instagram.com")) {
-      return { label: "Instagram", supported: true, tone: "good", message: "支援 Instagram Reels 與公開單篇影片。" };
+      return { label: "Instagram", supported: true, tone: "good", message: "支援 Instagram Reels 與公開單篇影片。", url: urlToParse };
     }
 
     return {
-      label: "未支援平台",
-      supported: false,
-      tone: "bad",
-      message: "目前支援 YouTube、Facebook Reels、Instagram Reels / 單篇影片。",
+      label: host || "通用網頁",
+      supported: true,
+      tone: "good",
+      message: `準備解析 ${host} 影片。`,
+      url: urlToParse,
     };
   }
 

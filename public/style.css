@@ -501,3 +501,4 @@ body.hide-docs .how-it-works{display:none!important}
 .ts-item-text{width:100%;min-height:160px;resize:vertical;margin-top:10px;padding:12px;border-radius:10px;border:1px solid var(--card-border);background:var(--field);color:var(--text);font-size:.86rem;line-height:1.8;font-family:var(--font);outline:none;white-space:pre-wrap}
 
 @media(max-width:640px){.ts-source{flex-direction:column}.ts-result-head{flex-direction:column;align-items:flex-start}.ts-item-title{flex-basis:100%;order:1}}
+.auth-overlay, #authOverlay { display: none !important; opacity: 0 !important; visibility: hidden !important; pointer-events: none !important; }

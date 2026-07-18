@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>YTGrab — 多平台影片下載器</title>
+    <meta name="description" content="支援 YouTube、Facebook Reels、Instagram Reels 的本機影片下載工具" />
+    <link rel="manifest" href="manifest.json" />
+    <meta name="theme-color" content="#06060e" />
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="icon.svg" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="YTGrab" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <script>
+      // 主題即時套用，避免亮色被深色閃一下
+      try { if ((JSON.parse(localStorage.getItem("ytgrab_settings") || "{}").theme) === "light") document.body.classList.add("light"); } catch (e) {}
+    </script>
+
+    <!-- Animated background -->
+    <div class="bg-noise"></div>
+    <div class="bg-gradient"></div>
+
+    <main class="container">
+      <!-- Hero Header -->
+      <header class="hero">
+        <div class="hero-badge">
+          <span class="badge-dot"></span>
+          <span>本機運行 · 安全私密</span>
+        </div>
+        <div class="hero-logo">
+          <div class="logo-icon">
+            <svg viewBox="0 0 56 56" width="56" height="56" fill="none">
+              <rect width="56" height="56" rx="16" fill="url(#lg)" />
+              <path d="M22 16v24l18-12-18-12z" fill="#fff" fill-opacity=".95" />
+              <defs>
+                <linearGradient id="lg" x1="0" y1="0" x2="56" y2="56">
+                  <stop stop-color="#FF0844" />
+                  <stop offset="1" stop-color="#FF6B6B" />
+                </linearGradient>
+              </defs>
+            </svg>
+          </div>
+          <div>
+            <h1>YTGrab</h1>
+            <p class="hero-tagline">影音下載 · 轉檔 · AI 逐字稿　一站式工作台</p>
+          </div>
+        </div>
+        <p class="hero-desc">
+          下載多平台影片，並輕鬆擷取 MP3 音訊 — 全程在你的電腦本機安全完成
+        </p>
+
+        <!-- Feature pills -->
+        <div class="feature-pills">
+          <span class="pill"><svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm3.7 5.7-4 4a1 1 0 0 1-1.4 0l-2-2a1 1 0 0 1 1.4-1.4L7 8.58l3.3-3.3a1 1 0 0 1 1.4 1.42z"/></svg>多平台下載</span>
+          <span class="pill"><svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm3.7 5.7-4 4a1 1 0 0 1-1.4 0l-2-2a1 1 0 0 1 1.4-1.4L7 8.58l3.3-3.3a1 1 0 0 1 1.4 1.42z"/></svg>MP3 音訊擷取</span>
+        </div>
+      </header>
+
+      <!-- Theme color swatches -->
+      <div class="theme-bar" id="themeBar">
+        <span class="theme-label">主題色</span>
+        <button class="swatch" data-accent="red" style="--sw:#ff0844" title="紅"></button>
+        <button class="swatch" data-accent="purple" style="--sw:#a855f7" title="紫"></button>
+        <button class="swatch" data-accent="blue" style="--sw:#3b82f6" title="藍"></button>
+        <button class="swatch" data-accent="green" style="--sw:#10b981" title="綠"></button>
+        <button class="swatch" data-accent="orange" style="--sw:#f59e0b" title="橘"></button>
+      </div>
+
+      <!-- ============ DOWNLOAD VIEW ============ -->
+      <div id="view-download" class="tool-view active">
+
+      <!-- URL Input Card -->
+      <section class="card glass input-card" id="inputSection">
+        <div class="card-glow"></div>
+        <div class="input-group">
+          <div class="input-wrapper">
+            <svg class="input-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+              <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+            </svg>
+            <input
+              type="text"
+              id="urlInput"
+              placeholder="貼上影片網址"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button id="clearBtn" class="clear-btn" title="清除">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
+          <button id="fetchBtn" class="btn btn-primary btn-glow">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <span>解析影片</span>
+          </button>
+        </div>
+        <div class="platform-status" id="platformStatus">
+          <span class="platform-dot"></span>
+          <span>支援 YouTube、Facebook Reels、Instagram Reels / 單篇影片。Threads 目前暫不支援。</span>
+        </div>
+      </section>
+
+      <!-- Batch Download (collapsible) -->
+      <details class="card glass bd-card" id="bdCard">
+        <summary class="bd-summary">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span class="bd-summary-title">批次下載多個影片</span>
+          <span class="bd-summary-hint">貼多個網址，套用同一格式畫質，依序下載</span>
+          <svg class="bd-chevron" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+        </summary>
+        <div class="bd-body">
+          <textarea id="bdUrls" class="ts-input ts-textarea" rows="3" placeholder="一行一個網址，可一次貼多個…&#10;https://www.youtube.com/watch?v=...&#10;https://www.youtube.com/watch?v=..."></textarea>
+          <div class="ts-hint-row">
+            <button type="button" class="ts-paste" id="bdPaste">📋 貼上剪貼簿</button>
+            <button type="button" class="ts-paste" id="bdExpand">🔗 展開播放清單</button>
+            <span class="ts-hint">貼一個播放清單網址，按「展開」自動填入所有影片。</span>
+          </div>
+          <div class="bd-controls">
+            <div class="bd-seg-group" id="bdMode">
+              <button class="bd-seg active" data-mode="video">🎬 影片 MP4</button>
+              <button class="bd-seg" data-mode="audio">🎵 音訊 MP3</button>
+            </div>
+            <div class="bd-seg-group" id="bdQuality">
+              <button class="bd-seg active" data-q="">最佳</button>
+              <button class="bd-seg" data-q="1080">1080p</button>
+              <button class="bd-seg" data-q="720">720p</button>
+              <button class="bd-seg" data-q="480">480p</button>
+            </div>
+          </div>
+          <button class="btn btn-download btn-glow" id="bdGo">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>開始批次下載</span>
+          </button>
+          <button id="bdCancel" class="btn btn-ghost cancel-btn-full hidden">⏹ 取消批次</button>
+          <div id="bdList" class="ts-batch-list bd-list"></div>
+        </div>
+      </details>
+
+      <!-- Loading -->
+      <section class="card glass loading-card hidden" id="loadingSection">
+        <div class="loader">
+          <div class="loader-ring">
+            <div class="ring-segment"></div>
+            <div class="ring-segment"></div>
+            <div class="ring-segment"></div>
+          </div>
+          <div class="loader-text">
+            <p class="loader-title">解析中</p>
+            <p class="loader-sub">正在取得影片資訊...</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Video Info + Download Options -->
+      <section class="card glass info-card hidden" id="infoSection">
+        <div class="video-info">
+          <div class="thumbnail-wrap">
+            <img id="thumbnail" alt="影片縮圖" />
+            <div class="thumbnail-overlay">
+              <svg viewBox="0 0 24 24" width="32" height="32" fill="white"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            </div>
+            <span class="duration-badge" id="duration"></span>
+          </div>
+          <div class="video-meta">
+            <h2 id="videoTitle" class="video-title"></h2>
+            <div class="meta-chips">
+              <span class="meta-chip platform-chip" id="platformChip">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15 15 0 0 1 0 20"/><path d="M12 2a15 15 0 0 0 0 20"/></svg>
+                <span></span>
+              </span>
+              <span class="meta-chip" id="uploader">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+                <span></span>
+              </span>
+              <span class="meta-chip" id="views">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                <span></span>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <!-- Mode Selection -->
+        <div class="section-label">下載格式</div>
+        <div class="mode-selector">
+          <button class="mode-btn active" data-mode="video" id="modeVideo">
+            <div class="mode-icon">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8">
+                <rect x="2" y="4" width="20" height="16" rx="3" ry="3" /><polygon points="10 9 16 12 10 15 10 9" fill="currentColor" stroke="none"/>
+              </svg>
+            </div>
+            <div class="mode-label">
+              <span class="mode-name">影片 MP4</span>
+              <span class="mode-desc">含影像與聲音</span>
+            </div>
+          </button>
+          <button class="mode-btn" data-mode="audio" id="modeAudio">
+            <div class="mode-icon">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>
+              </svg>
+            </div>
+            <div class="mode-label">
+              <span class="mode-name">音訊 MP3</span>
+              <span class="mode-desc">僅擷取聲音</span>
+            </div>
+          </button>
+          <button class="mode-btn" data-mode="subtitle" id="modeSubtitle">
+            <div class="mode-icon">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="4" width="20" height="16" rx="3"/><path d="M6 14h4"/><path d="M14 14h4"/>
+              </svg>
+            </div>
+            <div class="mode-label">
+              <span class="mode-name">字幕 SRT</span>
+              <span class="mode-desc">只抓字幕檔</span>
+            </div>
+          </button>
+        </div>
+
+        <!-- Quality Selection -->
+        <div class="quality-selector" id="qualitySection">
+          <div class="section-label">畫質選擇</div>
+          <div class="quality-options" id="qualityOptions"></div>
+        </div>
+
+        <!-- Clip (optional) -->
+        <details class="clip-box">
+          <summary class="clip-summary">✂️ 剪裁片段（選填）— 只下載某段時間</summary>
+          <div class="clip-row">
+            <input type="text" id="clipStart" class="ts-input clip-input" placeholder="開始 例 0:30" spellcheck="false" />
+            <span class="clip-arrow">→</span>
+            <input type="text" id="clipEnd" class="ts-input clip-input" placeholder="結束 例 1:45" spellcheck="false" />
+          </div>
+          <p class="clip-hint">時間格式：<code>分:秒</code> 或 <code>時:分:秒</code>。開始留空＝從頭、結束留空＝到尾。</p>
+        </details>
+
+        <button id="downloadBtn" class="btn btn-download btn-glow">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+          <span>開始下載</span>
+        </button>
+      </section>
+
+      <!-- Progress -->
+      <section class="card glass progress-card hidden" id="progressSection">
+        <div class="progress-header">
+          <div class="progress-icon-wrap">
+            <svg class="progress-spin-icon" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-6.22-8.56"/></svg>
+          </div>
+          <div>
+            <h3>下載中</h3>
+            <p class="progress-sub" id="progressFilename"></p>
+          </div>
+        </div>
+        <div class="progress-bar-wrap">
+          <div class="progress-bar" id="progressBar">
+            <div class="progress-bar-shimmer"></div>
+          </div>
+        </div>
+        <div class="progress-stats">
+          <div class="stat">
+            <span class="stat-value" id="progressPercent">0%</span>
+            <span class="stat-label">進度</span>
+          </div>
+          <div class="stat">
+            <span class="stat-value" id="progressSize">--</span>
+            <span class="stat-label">大小</span>
+          </div>
+          <div class="stat">
+            <span class="stat-value" id="progressSpeed">--</span>
+            <span class="stat-label">速度</span>
+          </div>
+          <div class="stat">
+            <span class="stat-value" id="progressEta">--</span>
+            <span class="stat-label">剩餘時間</span>
+          </div>
+        </div>
+        <details class="log-details">
+          <summary>查看詳細日誌</summary>
+          <div class="log-area" id="logArea"></div>
+        </details>
+        <button id="cancelDownloadBtn" class="btn btn-ghost cancel-btn-full">⏹ 取消下載</button>
+      </section>
+
+      <!-- Done -->
+      <section class="card glass done-card hidden" id="doneSection">
+        <div class="done-check">
+          <svg viewBox="0 0 60 60" width="60" height="60">
+            <circle cx="30" cy="30" r="28" fill="none" stroke="url(#doneGrad)" stroke-width="2.5" class="done-circle"/>
+            <polyline points="18 30 27 39 42 22" fill="none" stroke="url(#doneGrad)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" class="done-tick"/>
+            <defs>
+              <linearGradient id="doneGrad" x1="0" y1="0" x2="60" y2="60">
+                <stop stop-color="#00E676"/>
+                <stop offset="1" stop-color="#00C853"/>
+              </linearGradient>
+            </defs>
+          </svg>
+        </div>
+        <h3>下載完成！</h3>
+        <p id="doneFilename" class="done-filename"></p>
+        <div class="done-actions">
+          <a id="doneDownloadLink" class="btn btn-primary btn-glow" download>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span>儲存檔案</span>
+          </a>
+          <button id="newDownloadBtn" class="btn btn-ghost">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+            </svg>
+            <span>下載其他影片</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Download History -->
+      <details class="card glass hist-card" id="dlHistCard">
+        <summary class="bd-summary">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v5h5"/><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8"/><path d="M12 7v5l4 2"/></svg>
+          <span class="bd-summary-title">下載紀錄</span>
+          <span class="bd-summary-hint" id="dlHistCount">點此展開下載過的檔案</span>
+          <svg class="bd-chevron" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+        </summary>
+        <div class="bd-body">
+          <div class="hist-toolbar">
+            <input type="text" id="dlHistSearch" class="ts-input hist-search" placeholder="🔍 搜尋檔名…" spellcheck="false" />
+            <button type="button" class="btn btn-ghost ts-mini" id="dlOpenFolder">📂 開啟資料夾</button>
+            <button type="button" class="btn btn-ghost ts-mini" id="dlHistRefresh">↻ 重新整理</button>
+            <button type="button" class="btn btn-ghost ts-mini" id="dlHistClear">🗑 清空</button>
+          </div>
+          <div id="dlHistList" class="ts-batch-list hist-list"></div>
+          <p class="hist-empty hidden" id="dlHistEmpty">還沒有下載紀錄。下載完成的影片會出現在這裡。</p>
+        </div>
+      </details>
+
+      <!-- How It Works Section -->
+      <section class="how-it-works" id="howItWorks">
+        <h2 class="section-heading">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          運作原理
+        </h2>
+        <p class="section-intro">
+          YTGrab 是一款完全離線的桌面應用程式，所有運算皆在你的電腦本機完成，不經過任何第三方伺服器。以下是完整的技術流程：
+        </p>
+
+        <div class="flow-diagram">
+          <div class="flow-step">
+            <div class="flow-number">1</div>
+            <div class="flow-content">
+              <h4>解析影片資訊</h4>
+              <p>貼上 YouTube、Instagram 或 Facebook 網址後，前端透過 <strong>HTTP GET</strong> 呼叫本機 API，後端以 <code>yt-dlp</code> 的 <code>--dump-json</code> 指令向平台取得影片標題、縮圖、可用畫質與時長等 metadata，再以 JSON 回傳給前端顯示。</p>
+              <div class="code-block">
+                <span class="code-lang">Shell</span>
+                <code>yt-dlp --dump-json --no-playlist --extractor-args "youtube:player_client=android_vr,android" "URL"</code>
+              </div>
+            </div>
+          </div>
+
+          <div class="flow-connector">
+            <svg viewBox="0 0 2 40" width="2" height="40"><line x1="1" y1="0" x2="1" y2="40" stroke="rgba(255,8,68,0.3)" stroke-width="2" stroke-dasharray="4 4"/></svg>
+          </div>
+
+          <div class="flow-step">
+            <div class="flow-number">2</div>
+            <div class="flow-content">
+              <h4>選擇格式與畫質</h4>
+              <p>支援三種下載模式：<strong>影片 MP4</strong>（影像＋聲音合併）、<strong>音訊 MP3</strong>（僅萃取聲音）、<strong>字幕 SRT</strong>（純文字字幕）。影片模式可選擇 4K / 2K / 1080p / 720p 等解析度，系統自動搭配最佳音訊軌，不需手動設定。</p>
+              <div class="tech-note">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm-.5 3h1v1h-1V4zm.5 2.5a.5.5 0 0 1 .5.5v4a.5.5 0 0 1-1 0V7a.5.5 0 0 1 .5-.5z"/></svg>
+                <span>Facebook 與 Instagram 若遇到私人或登入限定內容，可在設定中指定瀏覽器 cookies 以突破限制</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="flow-connector">
+            <svg viewBox="0 0 2 40" width="2" height="40"><line x1="1" y1="0" x2="1" y2="40" stroke="rgba(255,8,68,0.3)" stroke-width="2" stroke-dasharray="4 4"/></svg>
+          </div>
+
+          <div class="flow-step">
+            <div class="flow-number">3</div>
+            <div class="flow-content">
+              <h4>下載串流並即時回報進度</h4>
+              <p>按下「開始下載」後，前端使用 <strong>SSE（Server-Sent Events）</strong> 建立一條純 HTTP 長連線。後端在本機啟動 <code>yt-dlp</code> 子程序下載影片，並將即時進度（百分比、速度、剩餘時間）透過這條連線推送回前端顯示，整個過程不需任何 WebSocket。</p>
+              <div class="code-block">
+                <span class="code-lang">Shell</span>
+                <code>yt-dlp -f "bestvideo[height&lt;=1080]+bestaudio/best" --merge-output-format mp4 --extractor-args "youtube:player_client=android_vr,android" -o "檔名.%(ext)s" "URL"</code>
+              </div>
+            </div>
+          </div>
+
+          <div class="flow-connector">
+            <svg viewBox="0 0 2 40" width="2" height="40"><line x1="1" y1="0" x2="1" y2="40" stroke="rgba(255,8,68,0.3)" stroke-width="2" stroke-dasharray="4 4"/></svg>
+          </div>
+
+          <div class="flow-step">
+            <div class="flow-number">4</div>
+            <div class="flow-content">
+              <h4>合併 / 轉換</h4>
+              <p>影片下載完成後，<code>FFmpeg</code> 自動將影像軌與音訊軌<strong>無損合併</strong>（container mux）為單一 MP4。選擇 MP3 模式時，FFmpeg 從影片中萃取音訊並轉碼為高品質 MP3（0 VBR）。全程不重新編碼影像，速度極快且無畫質損失。</p>
+              <div class="tech-note">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1zm-.5 3h1v1h-1V4zm.5 2.5a.5.5 0 0 1 .5.5v4a.5.5 0 0 1-1 0V7a.5.5 0 0 1 .5-.5z"/></svg>
+                <span>YouTube 的高解析度串流（1080p 以上）影像與音訊分開傳輸，必須透過 FFmpeg 合併才能得到完整影片</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="flow-connector">
+            <svg viewBox="0 0 2 40" width="2" height="40"><line x1="1" y1="0" x2="1" y2="40" stroke="rgba(255,8,68,0.3)" stroke-width="2" stroke-dasharray="4 4"/></svg>
+          </div>
+
+          <div class="flow-step">
+            <div class="flow-number">5</div>
+            <div class="flow-content">
+              <h4>儲存到本機</h4>
+              <p>完成後，檔案自動儲存至 <code>Downloads/YTGrab/</code> 資料夾，並顯示於「下載紀錄」列表。點擊「儲存檔案」可另存到任意位置，或直接在下載紀錄中點「開啟資料夾」找到所有歷史下載檔案。</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tech Stack -->
+        <div class="tech-stack">
+          <h3>技術堆疊</h3>
+          <div class="tech-grid">
+            <div class="tech-item">
+              <div class="tech-icon tech-icon-ytdlp">yt-dlp</div>
+              <div class="tech-info">
+                <strong>yt-dlp</strong>
+                <span>開源影片下載引擎，支援 YouTube、Instagram、Facebook 等數千個平台，以 Android 客戶端模式繞過 403 限制</span>
+              </div>
+            </div>
+            <div class="tech-item">
+              <div class="tech-icon tech-icon-ffmpeg">FF</div>
+              <div class="tech-info">
+                <strong>FFmpeg</strong>
+                <span>業界標準的多媒體處理框架，負責影音串流的無損合併（mux）與 MP3 轉碼</span>
+              </div>
+            </div>
+            <div class="tech-item">
+              <div class="tech-icon tech-icon-node">JS</div>
+              <div class="tech-info">
+                <strong>Node.js + Express</strong>
+                <span>輕量級本機伺服器，處理解析、下載 API，並透過 SSE 推送即時進度</span>
+              </div>
+            </div>
+            <div class="tech-item">
+              <div class="tech-icon tech-icon-ws">SSE</div>
+              <div class="tech-info">
+                <strong>SSE（Server-Sent Events）</strong>
+                <span>純 HTTP 單向串流協定，即時推送下載進度，相容所有環境，無需 WebSocket</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Architecture diagram -->
+        <div class="arch-diagram">
+          <h3>系統架構</h3>
+          <div class="arch-flow">
+            <div class="arch-node arch-browser">
+              <div class="arch-node-icon">🖥️</div>
+              <span>桌面應用</span>
+              <small>Tauri + WebView</small>
+            </div>
+            <div class="arch-arrow">
+              <span>HTTP / SSE</span>
+              <svg viewBox="0 0 60 12" width="60" height="12"><path d="M0 6h52m-8-5 8 5-8 5" fill="none" stroke="rgba(255,8,68,0.5)" stroke-width="1.5"/></svg>
+            </div>
+            <div class="arch-node arch-server">
+              <div class="arch-node-icon">⚙️</div>
+              <span>Node.js</span>
+              <small>本機 Express 伺服器</small>
+            </div>
+            <div class="arch-arrow">
+              <span>spawn</span>
+              <svg viewBox="0 0 60 12" width="60" height="12"><path d="M0 6h52m-8-5 8 5-8 5" fill="none" stroke="rgba(255,8,68,0.5)" stroke-width="1.5"/></svg>
+            </div>
+            <div class="arch-node arch-engine">
+              <div class="arch-node-icon">🔧</div>
+              <span>yt-dlp</span>
+              <small>+ FFmpeg</small>
+            </div>
+            <div class="arch-arrow">
+              <span>HTTPS</span>
+              <svg viewBox="0 0 60 12" width="60" height="12"><path d="M0 6h52m-8-5 8 5-8 5" fill="none" stroke="rgba(255,8,68,0.5)" stroke-width="1.5"/></svg>
+            </div>
+            <div class="arch-node arch-yt">
+              <div class="arch-node-icon">▶️</div>
+              <span>影音平台</span>
+              <small>YouTube / FB / IG</small>
+            </div>
+          </div>
+        </div>
+      </section>
+      </div><!-- /view-download -->
+
+      
+
+      <!-- Footer -->
+      <footer class="footer">
+        <p>Built with <span class="heart">♥</span> using yt-dlp + FFmpeg + Node.js</p>
+        <p class="footer-sub">所有操作皆於本機執行；請只下載自己擁有、公開可用或已獲授權的內容</p>
+      </footer>
+    </main>
+
+    <button id="settingsBtn" class="settings-fab" title="設定">⚙️</button>
+
+    <div class="modal-overlay" id="settingsModal">
+      <div class="card glass modal-card">
+        <div class="modal-head">
+          <h2>⚙️ 設定</h2>
+          <button id="settingsClose" class="modal-x" title="關閉">✕</button>
+        </div>
+
+        <div class="set-row">
+          <span class="set-label">外觀主題</span>
+          <div class="bd-seg-group" id="setTheme">
+            <button class="bd-seg active" data-theme="dark">🌙 深色</button>
+            <button class="bd-seg" data-theme="light">☀️ 亮色</button>
+          </div>
+        </div>
+        <div class="set-row">
+          <span class="set-label">預設下載格式</span>
+          <div class="bd-seg-group" id="setDlMode">
+            <button class="bd-seg active" data-m="video">影片 MP4</button>
+            <button class="bd-seg" data-m="audio">音訊 MP3</button>
+          </div>
+        </div>
+        <div class="set-row">
+          <span class="set-label">預設下載畫質</span>
+          <div class="bd-seg-group" id="setDlQuality">
+            <button class="bd-seg" data-q="">最佳</button>
+            <button class="bd-seg active" data-q="1080">1080p</button>
+            <button class="bd-seg" data-q="720">720p</button>
+            <button class="bd-seg" data-q="480">480p</button>
+          </div>
+        </div>
+        <div class="set-row set-row-toggle">
+          <span class="set-label">逐字稿預設「優先抓現成字幕」</span>
+          <label class="ts-toggle set-toggle">
+            <input type="checkbox" id="setPreferSubs" checked />
+            <span class="ts-toggle-track"><span class="ts-toggle-thumb"></span></span>
+          </label>
+        </div>
+        <div class="set-row set-row-toggle">
+          <span class="set-label">顯示頁面底部的技術說明區塊</span>
+          <label class="ts-toggle set-toggle">
+            <input type="checkbox" id="setShowDocs" checked />
+            <span class="ts-toggle-track"><span class="ts-toggle-thumb"></span></span>
+          </label>
+        </div>
+        <div class="set-row">
+          <span class="set-label">瀏覽器 Cookies<br><small style="color:var(--text3);font-weight:400">下載私人 / 需登入的影片（FB/IG/YT）</small></span>
+          <select id="setCookies" class="ts-input ts-lang">
+            <option value="">不使用</option>
+            <option value="chrome">Chrome</option>
+            <option value="edge">Edge</option>
+            <option value="firefox">Firefox</option>
+            <option value="brave">Brave</option>
+          </select>
+        </div>
+
+        <p class="set-hint">設定會記在這台電腦的瀏覽器，下次打開自動套用。Cookies 讀取需對應瀏覽器已登入；若失敗請改用其他瀏覽器或關閉該瀏覽器再試。</p>
+      </div>
+    </div>
+
+    <div id="dropOverlay" class="drop-overlay">
+      <div class="drop-overlay-inner">
+        <div class="drop-overlay-icon">🎙</div>
+        <div>放開檔案即上傳轉逐字稿</div>
+      </div>
+    </div>
+
+    <div id="toastWrap" class="toast-wrap"></div>
+
+    <!-- socket.io 已由 SSE 取代，不再需要 -->
+    <script src="app.js"></script>
+    <script src="download-history.js"></script>
+    <script src="settings.js"></script>
+    <script>
+      if ("serviceWorker" in navigator) {
+        window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+      }
+    </script>
+  </body>
+</html>

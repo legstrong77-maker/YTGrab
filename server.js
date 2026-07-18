@@ -9,17 +9,34 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
 
-const DOWNLOAD_DIR = path.join(__dirname, "downloads");
-if (!fs.existsSync(DOWNLOAD_DIR)) fs.mkdirSync(DOWNLOAD_DIR);
+const os = require("os");
+const DOWNLOAD_DIR = path.join(os.homedir(), "Downloads", "YTGrab");
+if (!fs.existsSync(DOWNLOAD_DIR)) fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
 
 // ffmpeg path - explicit location for yt-dlp
-const FFMPEG_DIR = String.raw`C:\Users\User\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-8.1-full_build\bin`;
+const FFMPEG_DIR = (() => {
+  if (process.env.FFMPEG_DIR && fs.existsSync(process.env.FFMPEG_DIR)) {
+    return process.env.FFMPEG_DIR;
+  }
+  const exeDir = path.dirname(process.execPath);
+  const p2 = path.join(exeDir, "bin");
+  if (fs.existsSync(p2)) return p2;
+  return String.raw`C:\Users\User\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-8.1-full_build\bin`;
+})();
 const FFMPEG = path.join(FFMPEG_DIR, "ffmpeg.exe");
 const FFPROBE = path.join(FFMPEG_DIR, "ffprobe.exe");
 // drawtext 用字型（微軟正黑，支援中文）；路徑在 filter 內需跳脫冒號
 const FONT = "C\\:/Windows/Fonts/msjh.ttc";
 
 app.use(express.static(path.join(__dirname, "public")));
+
+app.get("/", (req, res) => {
+  const indexPath = path.join(__dirname, "public", "index.html");
+  if (fs.existsSync(indexPath)) {
+    return res.sendFile(indexPath);
+  }
+  res.status(404).send("Cannot find index.html");
+});
 
 // ffprobe 取得影片長度（秒），給進度估算用
 function ffprobeDuration(file) {
@@ -111,11 +128,11 @@ function getPlatform(url) {
 
 function buildBaseArgs() {
   return [
-    "-m",
-    "yt_dlp",
     "--no-playlist",
     "--ffmpeg-location",
     FFMPEG_DIR,
+    "--extractor-args",
+    "youtube:player_client=android_vr,android",
   ];
 }
 

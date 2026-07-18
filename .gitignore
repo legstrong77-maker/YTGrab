@@ -7,3 +7,13 @@ downloads/
 __pycache__/
 transcribe_work/
 *.log
+
+# 打包與大容量二進位檔產物
+/bin/
+/resources/
+/YTGrab-Portable/
+/YTGrab-Lite-Portable/
+/tauri-wrapper/
+/*.exe
+/*.zip
+target/

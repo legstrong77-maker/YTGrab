@@ -24,21 +24,6 @@
       // 主題即時套用，避免亮色被深色閃一下
       try { if ((JSON.parse(localStorage.getItem("ytgrab_settings") || "{}").theme) === "light") document.body.classList.add("light"); } catch (e) {}
     </script>
-    <!-- Password Overlay -->
-    <div class="auth-overlay" id="authOverlay">
-      <div class="card glass auth-card">
-        <div class="auth-icon">🔒</div>
-        <h2>專屬防盜機制</h2>
-        <p>請問，你知道作者是誰嗎？</p>
-        <div class="input-wrapper" style="margin-top: 20px;">
-          <input type="text" id="authInput" placeholder="請輸入答案..." autocomplete="off">
-        </div>
-        <p id="authError" class="auth-error hidden">答案錯誤，請再試一次！</p>
-        <button id="authBtn" class="btn btn-primary btn-glow" style="width: 100%; margin-top: 20px;">
-          <span>驗證</span>
-        </button>
-      </div>
-    </div>
 
     <!-- Animated background -->
     <div class="bg-noise"></div>
